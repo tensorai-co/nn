@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Without `nn-cuda`, so that plain commands need no CUDA compiler
+default-members = ["crates/nn", "crates/nn-build", "crates/nn-core", "crates/nn-cpu"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/tensorai-co/nn"
+
+[workspace.dependencies]
+nn-build = { path = "crates/nn-build", version = "0.1.0" }
+nn-core = { path = "crates/nn-core", version = "0.1.0" }
+nn-cpu = { path = "crates/nn-cpu", version = "0.1.0" }
+nn-cuda = { path = "crates/nn-cuda", version = "0.1.0" }
+nn-kernels = { path = "crates/nn-kernels", version = "0.1.0" }
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+half = { version = "2", features = ["bytemuck"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

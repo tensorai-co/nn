@@ -1,0 +1,17 @@
+[package]
+name = "nn-cpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CPU backend for nn"
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+nn-core.workspace = true
+rayon = "1"
+
+[lints]
+workspace = true

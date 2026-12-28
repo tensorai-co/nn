@@ -1,0 +1,21 @@
+[package]
+name = "nn-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Finds, downloads and runs GPU compilers from a build script"
+
+[features]
+# Download a compiler when none is installed
+fetch = ["dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:ureq"]
+
+[dependencies]
+lzma-rust2 = { version = "0.27", optional = true }
+sha2 = { version = "0.11", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+ureq = { version = "3", optional = true }
+
+[lints]
+workspace = true

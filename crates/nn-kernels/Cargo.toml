@@ -1,0 +1,11 @@
+[package]
+name = "nn-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Portable GPU kernel source for nn"
+
+[lints]
+workspace = true

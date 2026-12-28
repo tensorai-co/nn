@@ -1,0 +1,254 @@
+// nn-build: min-target sm_80
+//
+// Attention with the matrix instruction. The method is that of FlashAttention-2
+// (https://arxiv.org/abs/2307.08691).
+//
+// Each block of 4 warps computes up to ROWS query rows and walks over the keys
+// in groups of KEYS. As in the portable version, the largest score so far is
+// tracked, so the table of scores is never stored. While the scores of a group
+// are computed, its values are on their way from main memory, and after that
+// the next keys are.
+//
+// With few query rows there would be few blocks, and most of the GPU would
+// have nothing to do. Then the keys are split into parts with their own
+// blocks, and `nn_attention_flash_join` combines the results.
+#include "tensor_core.h"
+
+#include <attention_shape.h>
+
+#define WARPS 4
+#define NONE (-1e30f)  // lower than any score
+
+// Combines a value over the four threads that share a row.
+template <typename F>
+NN_FN float across_row(float x, F f) {
+  x = f(x, __shfl_xor_sync(0xffffffff, x, 1));
+  return f(x, __shfl_xor_sync(0xffffffff, x, 2));
+}
+
+// The running result of a warp, which has GROUPS groups of 16 query rows.
+// Each thread has two rows of each group.
+template <int DIM, int GROUPS>
+struct Result {
+  float sum[GROUPS][DIM / 8][4];
+  float max[GROUPS][2], total[GROUPS][2];
+};
+
+// Turns scores into weights, and scales the earlier results to match.
+template <int DIM, int GROUPS, int COLUMNS>
+NN_FN void softmax(float (&score)[GROUPS][COLUMNS][4], Result<DIM, GROUPS> &result, float scale) {
+#pragma unroll
+  for (int g = 0; g < GROUPS; g++) {
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      float max = result.max[g][h];
+#pragma unroll
+      for (int j = 0; j < COLUMNS; j++)
+        max = fmaxf(max, fmaxf(score[g][j][h * 2], score[g][j][h * 2 + 1]));
+      max = across_row(max, Max());
+      // If nothing is visible yet, this makes every weight 0.
+      const float base = max == NONE ? 0.0f : max * scale;
+      const float shrink = power_of_two(result.max[g][h] * scale - base);
+      result.max[g][h] = max;
+
+      float added = 0.0f;
+#pragma unroll
+      for (int j = 0; j < COLUMNS; j++) {
+#pragma unroll
+        for (int p = h * 2; p < h * 2 + 2; p++) {
+          score[g][j][p] = power_of_two(score[g][j][p] * scale - base);
+          added += score[g][j][p];
+        }
+      }
+      // Each thread keeps its own share. They are added up at the end.
+      result.total[g][h] = result.total[g][h] * shrink + added;
+#pragma unroll
+      for (int d = 0; d < DIM / 8; d++) {
+        result.sum[g][d][h * 2] *= shrink;
+        result.sum[g][d][h * 2 + 1] *= shrink;
+      }
+    }
+  }
+}
+
+template <int DIM, int ROWS, int KEYS, typename T>
+NN_FN void flash(const T *query, const T *key, const T *value, T *out, const unsigned char *mask,
+                 const AttentionShape &s, float *sums, float2 *stats, int part_keys) {
+  extern __shared__ __align__(16) unsigned char shared[];
+  typedef T Row[DIM];
+  Row *q = (Row *)shared, *k = q + ROWS, *v = k + KEYS;
+
+  const int tiles = (s.length + ROWS - 1) / ROWS;
+  const int first = blockIdx.x % tiles * ROWS;
+  const int head = blockIdx.x / tiles % s.heads, batch = blockIdx.x / tiles / s.heads;
+  const int64 block = batch * s.key_batch + head / (s.heads / s.key_heads) * s.key_head;
+  key += block;
+  value += block;
+  const int64 before = ((int64)batch * s.heads + head) * s.length + first;
+  query += before * DIM;
+  out += before * DIM;
+  if (mask) mask += batch * s.mask_batch + head * s.mask_head + (int64)first * s.key_length;
+
+  const int GROUPS = ROWS / WARPS / 16, COLUMNS = KEYS / 8;
+  const int lane = threadIdx.x % 32, r = lane / 4, c = lane % 4 * 2;
+  const int warp_row = threadIdx.x / 32 * GROUPS * 16;
+  const int rows = min(ROWS, s.length - first);
+  const bool active = warp_row < rows;
+  // Row i may see the keys before i + ahead.
+  const int ahead = s.causal ? first + 1 + s.key_length - s.length : s.key_length;
+  const int seen = s.causal ? min(s.key_length, rows - 1 + ahead) : s.key_length;
+  const int begin = blockIdx.y * part_keys, end = min(seen, begin + part_keys);
+  // Every row of this warp sees all keys before this one.
+  const int free = mask ? 0 : s.causal ? min(s.key_length, warp_row + ahead) : s.key_length;
+  const float scale = s.scale * 1.44269504f;  // for powers of 2, not of e
+
+  start_tile<ROWS, DIM>(q, query, 0, rows, 0, DIM);
+  if (begin < end) start_tile<KEYS, DIM>(k, key, begin, s.key_length, 0, DIM);
+  end_copies();
+
+  Result<DIM, GROUPS> result = {};
+#pragma unroll
+  for (int g = 0; g < GROUPS; g++) result.max[g][0] = result.max[g][1] = NONE;
+
+  for (int start = begin; start < end; start += KEYS) {
+    wait_copies<0>();
+    __syncthreads();
+    start_tile<KEYS, DIM>(v, value, start, s.key_length, 0, DIM);
+    end_copies();
+
+    float score[GROUPS][COLUMNS][4] = {};
+    if (active) {
+#pragma unroll
+      for (int d = 0; d < DIM; d += 16) {
+        unsigned a[GROUPS][4], b[KEYS / 16][4];
+#pragma unroll
+        for (int g = 0; g < GROUPS; g++) load_left(a[g], q, warp_row + g * 16, d);
+#pragma unroll
+        for (int j = 0; j < KEYS / 16; j++) load_right(b[j], k, j * 16, d);
+#pragma unroll
+        for (int g = 0; g < GROUPS; g++)
+#pragma unroll
+          for (int j = 0; j < COLUMNS; j++)
+            multiply_add<T>(score[g][j], a[g], &b[j / 2][j % 2 * 2]);
+      }
+    }
+
+    wait_copies<0>();
+    __syncthreads();
+    if (start + KEYS < end) start_tile<KEYS, DIM>(k, key, start + KEYS, s.key_length, 0, DIM);
+    end_copies();
+    if (!active) continue;
+
+    // Only the last few groups need this, unless there is a mask.
+    if (start + KEYS > free) {
+#pragma unroll
+      for (int g = 0; g < GROUPS; g++) {
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+          const int row = warp_row + g * 16 + r + p / 2 * 8;
+          const int limit = s.causal ? min(s.key_length, row + ahead) : s.key_length;
+#pragma unroll
+          for (int j = 0; j < COLUMNS; j++) {
+            const int at = start + j * 8 + c + p % 2;
+            if (at >= limit || (mask && row < rows && !mask[(int64)row * s.key_length + at]))
+              score[g][j][p] = NONE;
+          }
+        }
+      }
+    }
+    softmax(score, result, scale);
+
+    // The weights are already spread over the threads the way the instruction
+    // wants its left side.
+#pragma unroll
+    for (int j = 0; j < KEYS / 16; j++) {
+      unsigned a[GROUPS][4];
+#pragma unroll
+      for (int g = 0; g < GROUPS; g++) {
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+          const float *from = &score[g][j * 2 + p / 2][p % 2 * 2];
+          a[g][p] = pack<T>(from[0], from[1]);
+        }
+      }
+#pragma unroll
+      for (int d = 0; d < DIM; d += 16) {
+        unsigned b[4];
+        load_right_flipped(b, v, j * 16, d);
+#pragma unroll
+        for (int g = 0; g < GROUPS; g++) {
+          multiply_add<T>(result.sum[g][d / 8], a[g], &b[0]);
+          multiply_add<T>(result.sum[g][d / 8 + 1], a[g], &b[2]);
+        }
+      }
+    }
+  }
+  if (!active) return;
+
+  const int64 all_rows = (int64)s.length * s.heads * (gridDim.x / tiles / s.heads);
+#pragma unroll
+  for (int g = 0; g < GROUPS; g++) {
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const int row = warp_row + g * 16 + r + h * 8;
+      const float total = across_row(result.total[g][h], Add());
+      if (row >= rows) continue;
+      if (sums) {
+        const int64 to = blockIdx.y * all_rows + before + row;
+        if (c == 0) stats[to] = {result.max[g][h] * scale, total};
+#pragma unroll
+        for (int d = 0; d < DIM / 8; d++)
+          *(float2 *)&sums[to * DIM + d * 8 + c] = {result.sum[g][d][h * 2],
+                                                    result.sum[g][d][h * 2 + 1]};
+        continue;
+      }
+      const float share = total > 0.0f ? 1.0f / total : 0.0f;
+#pragma unroll
+      for (int d = 0; d < DIM / 8; d++)
+        *(unsigned *)&out[(int64)row * DIM + d * 8 + c] =
+            pack<T>(result.sum[g][d][h * 2] * share, result.sum[g][d][h * 2 + 1] * share);
+    }
+  }
+}
+
+// Combines the parts of each row. One block computes one row.
+template <typename T>
+NN_FN void join(const float *sums, const float2 *stats, T *out, int64 rows, int parts, int dim) {
+  const int64 row = blockIdx.x;
+  float max = NONE, total = 0.0f;
+  for (int i = 0; i < parts; i++)
+    if (stats[i * rows + row].y > 0.0f) max = fmaxf(max, stats[i * rows + row].x);
+  for (int i = 0; i < parts; i++)
+    total += stats[i * rows + row].y * power_of_two(stats[i * rows + row].x - max);
+  for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+    float sum = 0.0f;
+    for (int i = 0; i < parts; i++)
+      sum += sums[(i * rows + row) * dim + d] * power_of_two(stats[i * rows + row].x - max);
+    out[row * dim + d] = from_float<T>(total > 0.0f ? sum / total : 0.0f);
+  }
+}
+
+#define DEFINE_DIM(NAME, T, DIM, ROWS, KEYS)                                                 \
+  NN_KERNEL nn_attention_flash_##NAME##_##DIM(const T *query, const T *key, const T *value,  \
+                                              T *out, const unsigned char *mask,             \
+                                              AttentionShape s, float *sums, float2 *stats,  \
+                                              int part_keys) {                               \
+    flash<DIM, ROWS, KEYS>(query, key, value, out, mask, s, sums, stats, part_keys);         \
+  }
+// The same sizes as `FLASH` in the backend. They leave room for two blocks on
+// each processor where possible, so that one can work while the other waits.
+#define DEFINE(NAME, T)                                                                      \
+  DEFINE_DIM(NAME, T, 32, 128, 64)                                                           \
+  DEFINE_DIM(NAME, T, 64, 128, 64)                                                           \
+  DEFINE_DIM(NAME, T, 80, 128, 64)                                                           \
+  DEFINE_DIM(NAME, T, 96, 128, 64)                                                           \
+  DEFINE_DIM(NAME, T, 128, 64, 64)                                                           \
+  DEFINE_DIM(NAME, T, 160, 64, 32)                                                           \
+  DEFINE_DIM(NAME, T, 192, 64, 32)                                                           \
+  DEFINE_DIM(NAME, T, 256, 64, 64)                                                           \
+  NN_KERNEL nn_attention_flash_join_##NAME(const float *sums, const float2 *stats, T *out,   \
+                                           int64 rows, int parts, int dim) {                 \
+    join(sums, stats, out, rows, parts, dim);                                                \
+  }
+DEFINE(f16, half_t)
+DEFINE(bf16, bf16_t)

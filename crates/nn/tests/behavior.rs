@@ -1,0 +1,213 @@
+//! Rules that hold on every device.
+
+mod common;
+
+use common::{Random, close, devices};
+use nn::{AttentionOptions, DType, Device, Error, KernelPolicy, Tensor};
+
+fn random(shape: &[usize], seed: u64, device: &Device) -> Tensor {
+    let values = Random::new(seed).floats(shape.iter().product());
+    Tensor::from_slice(&values, shape, device).unwrap()
+}
+
+#[test]
+fn views_share_memory_and_keep_order() {
+    for device in devices() {
+        let values: Vec<i32> = (0..24).collect();
+        let x = Tensor::from_slice(&values, [2, 3, 4], &device).unwrap();
+        let y = x.transpose(1, 2).unwrap().slice(1, 1..3).unwrap();
+        assert_eq!(y.shape(), [2, 2, 3]);
+        let expected = [1, 5, 9, 2, 6, 10, 13, 17, 21, 14, 18, 22];
+        assert_eq!(y.to_vec::<i32>().unwrap(), expected);
+        assert_eq!(y.reshape([12]).unwrap().to_vec::<i32>().unwrap(), expected);
+        y.copy_from(&Tensor::zeros([2, 2, 3], DType::I32, &device).unwrap())
+            .unwrap();
+        let left = x.to_vec::<i32>().unwrap();
+        assert_eq!(&left[..8], [0, 0, 0, 3, 4, 0, 0, 7]);
+    }
+}
+
+#[test]
+fn copies_within_one_tensor() {
+    for device in devices() {
+        let x = Tensor::from_slice(&[1, 2, 3, 4, 5], [5], &device).unwrap();
+        let (from, to) = (x.slice(0, 0..4).unwrap(), x.slice(0, 1..5).unwrap());
+        to.copy_from(&from).unwrap();
+        assert_eq!(x.to_vec::<i32>().unwrap(), [1, 1, 2, 3, 4]);
+    }
+}
+
+#[test]
+fn casts() {
+    for device in devices() {
+        let x = Tensor::from_slice(&[0.0f32, 1.5, -2.75, 1000.0], [4], &device).unwrap();
+        for dtype in [DType::F16, DType::BF16] {
+            let y = x.cast(dtype).unwrap().cast(DType::F32).unwrap();
+            assert_eq!(y.to_vec::<f32>().unwrap(), [0.0, 1.5, -2.75, 1000.0]);
+        }
+        let ints = x.cast(DType::I32).unwrap();
+        assert_eq!(ints.to_vec::<i32>().unwrap(), [0, 1, -2, 1000]);
+        let bools = x.cast(DType::Bool).unwrap();
+        assert_eq!(bools.to_vec::<bool>().unwrap(), [false, true, true, true]);
+        assert!(x.to_vec::<i32>().is_err());
+    }
+}
+
+#[test]
+fn rounding_matches_the_half_crate() {
+    // Halfway cases, tiny values, overflow and NaN.
+    let mut values = vec![1.0 + 1.0 / 256.0, 1.0 + 3.0 / 256.0, 65519.9, 65520.0, 1e-7];
+    values.extend([5.96e-8, 1e-40, f32::MAX, f32::INFINITY, f32::NAN, -0.0]);
+    values.extend(Random::new(5).floats(2000));
+    for device in devices() {
+        let x = Tensor::from_slice(&values, [values.len()], &device).unwrap();
+        let f16s = x.cast(DType::F16).unwrap().to_vec::<half::f16>().unwrap();
+        let bf16s = x.cast(DType::BF16).unwrap().to_vec::<half::bf16>().unwrap();
+        for (i, &v) in values.iter().enumerate() {
+            let (a, b) = (half::f16::from_f32(v), half::bf16::from_f32(v));
+            assert!(f16s[i] == a || (a.is_nan() && f16s[i].is_nan()), "{v}");
+            assert!(bf16s[i] == b || (b.is_nan() && bf16s[i].is_nan()), "{v}");
+        }
+    }
+}
+
+#[test]
+fn broadcasting() {
+    for device in devices() {
+        let a = Tensor::from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], &device).unwrap();
+        let b = Tensor::from_slice(&[10.0, 20.0], [2, 1], &device).unwrap();
+        let sum = nn::add(&a, &b).unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(sum, [11.0, 12.0, 13.0, 24.0, 25.0, 26.0]);
+        let c = Tensor::from_slice(&[2.0, 0.0, 1.0], [3], &device).unwrap();
+        let product = nn::mul(&c, &a).unwrap().to_vec::<f32>().unwrap();
+        assert_eq!(product, [2.0, 0.0, 3.0, 8.0, 0.0, 6.0]);
+        assert!(nn::add(&a, &a.transpose(0, 1).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn one_token_at_a_time_equals_all_at_once() {
+    for device in devices() {
+        for dtype in [DType::F32, DType::BF16] {
+            let x = random(&[2, 4, 70, 64], 1, &device).cast(dtype).unwrap();
+            let kv = random(&[2, 2, 70, 64], 2, &device).cast(dtype).unwrap();
+            let options = AttentionOptions::new().causal(true);
+            let full = nn::attention(&x, &kv, &kv, &options).unwrap();
+            for i in [0, 1, 40, 69] {
+                let q = x.slice(2, i..i + 1).unwrap();
+                let past = kv.slice(2, 0..i + 1).unwrap();
+                let step = nn::attention(&q, &past, &past, &options).unwrap();
+                let expected = full.slice(2, i..i + 1).unwrap();
+                let get = |t: Tensor| t.cast(DType::F32).unwrap().to_vec().unwrap();
+                close("step", &get(step), &get(expected), 0.01);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_position_that_sees_nothing_gives_zeros() {
+    for device in devices() {
+        for dtype in [DType::F32, DType::BF16] {
+            let x = random(&[1, 1, 3, 32], 3, &device).cast(dtype).unwrap();
+            let mut mask = vec![true; 9];
+            mask[3..6].fill(false);
+            let mask = Tensor::from_slice(&mask, [3, 3], &device).unwrap();
+            let options = AttentionOptions::new().mask(mask);
+            let y = nn::attention(&x, &x, &x, &options).unwrap();
+            let y = y.cast(DType::F32).unwrap().to_vec::<f32>().unwrap();
+            assert!(y[32..64].iter().all(|&v| v == 0.0));
+            assert!(y[..32].iter().all(|&v| v != 0.0 && v.is_finite()));
+        }
+    }
+}
+
+#[test]
+fn ties_and_order() {
+    for device in devices() {
+        let x = Tensor::from_slice(&[3.0, 7.0, 7.0, 1.0, -1.0, 7.0], [1, 6], &device).unwrap();
+        assert_eq!(nn::argmax(&x).unwrap().to_vec::<i32>().unwrap(), [1]);
+        let (_, indices) = nn::top_k(&x, 5).unwrap();
+        assert_eq!(indices.to_vec::<i32>().unwrap(), [1, 2, 5, 0, 3]);
+    }
+}
+
+#[test]
+fn empty_tensors() {
+    for device in devices() {
+        let x = Tensor::zeros([0, 4], DType::F32, &device).unwrap();
+        let weight = random(&[3, 4], 1, &device);
+        assert_eq!(nn::linear(&x, &weight, None).unwrap().shape(), [0, 3]);
+        assert!(nn::silu(&x).unwrap().to_vec::<f32>().unwrap().is_empty());
+        let ids = Tensor::zeros([0], DType::I32, &device).unwrap();
+        assert_eq!(nn::embedding(&ids, &weight).unwrap().shape(), [0, 4]);
+    }
+}
+
+#[test]
+fn bad_input_is_an_error() {
+    for device in devices() {
+        let x = random(&[2, 4], 1, &device);
+        let short = random(&[3], 1, &device);
+        assert!(matches!(
+            nn::rms_norm(&x, &short, 1e-6),
+            Err(Error::Shape(_))
+        ));
+        assert!(matches!(
+            nn::linear(&x, &x.transpose(0, 1).unwrap(), None),
+            Err(Error::Shape(_))
+        ));
+        assert!(matches!(nn::embedding(&x, &x), Err(Error::DType { .. })));
+        assert!(nn::top_k(&x, 5).is_err());
+        assert!(nn::top_k(&x, 0).is_err());
+        assert!(x.reshape([3, 3]).is_err());
+        assert!(x.slice(1, 2..9).is_err());
+        assert!(x.transpose(0, 2).is_err());
+        assert!(Tensor::from_slice(&[1.0f32], [2], &device).is_err());
+        assert!(Tensor::zeros([usize::MAX, 2], DType::F32, &device).is_err());
+        let q = random(&[1, 1, 4, 8], 1, &device);
+        let k = random(&[1, 1, 2, 8], 1, &device);
+        let options = AttentionOptions::new().causal(true);
+        assert!(nn::attention(&q, &k, &k, &options).is_err());
+    }
+}
+
+#[test]
+fn ids_outside_the_table() {
+    for device in devices() {
+        let table = random(&[4, 2], 1, &device);
+        for id in [4, -1, i32::MAX] {
+            let ids = Tensor::from_slice(&[0, id], [2], &device).unwrap();
+            match nn::embedding(&ids, &table) {
+                Ok(rows) => {
+                    let rows = rows.to_vec::<f32>().unwrap();
+                    assert!(rows[0].is_finite() && rows[2].is_nan() && rows[3].is_nan());
+                }
+                Err(error) => assert!(matches!(error, Error::Index(_))),
+            }
+        }
+    }
+}
+
+#[test]
+fn device_names() {
+    let cpu: Device = "cpu".parse().unwrap();
+    assert_eq!(cpu, Device::cpu());
+    assert_eq!(cpu.to_string(), "cpu");
+    for text in ["", "tpu", "cuda:x", "cpu:0", "cuda:999"] {
+        assert!(text.parse::<Device>().is_err(), "{text}");
+    }
+}
+
+#[test]
+fn every_operation_ends_with_a_portable_kernel() {
+    for device in devices() {
+        let kernels = nn::kernels(&device);
+        for operation in ["linear", "attention"] {
+            let last = kernels.iter().rfind(|k| k.operation == operation).unwrap();
+            assert!(last.name == "portable" && last.available);
+        }
+        let portable = device.with_kernels(KernelPolicy::Portable);
+        assert_eq!(portable, device);
+    }
+}
