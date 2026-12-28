@@ -10,6 +10,7 @@ description = "CPU backend for nn"
 [dependencies]
 bytemuck.workspace = true
 half.workspace = true
+libm = "0.2"
 nn-core.workspace = true
 rayon = "1"
 

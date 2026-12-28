@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Random, close, devices};
-use nn::{AttentionOptions, DType, Device, Error, KernelPolicy, Tensor};
+use nn::{AttentionOptions, DType, Device, Error, KernelPolicy, Pages, Sequence, Tensor};
 
 fn random(shape: &[usize], seed: u64, device: &Device) -> Tensor {
     let values = Random::new(seed).floats(shape.iter().product());
@@ -34,6 +34,23 @@ fn copies_within_one_tensor() {
         let (from, to) = (x.slice(0, 0..4).unwrap(), x.slice(0, 1..5).unwrap());
         to.copy_from(&from).unwrap();
         assert_eq!(x.to_vec::<i32>().unwrap(), [1, 1, 2, 3, 4]);
+
+        // Large enough that a GPU would overwrite values before it reads them
+        let count = 100_000;
+        let start: Vec<i32> = (0..count).collect();
+        let shifted: Vec<i32> = (0..count).map(|i| (i - 1).max(0)).collect();
+        let size = count as usize;
+        let x = Tensor::from_slice(&start, [size], &device).unwrap();
+        let part = x.slice(0, 0..size - 1).unwrap();
+        let to = x.slice(0, 1..size).unwrap();
+        to.copy_from(&part).unwrap();
+        assert_eq!(x.to_vec::<i32>().unwrap(), shifted);
+
+        // Here the values, the indices and the target are all the same.
+        let turned: Vec<i32> = start.iter().rev().copied().collect();
+        let x = Tensor::from_slice(&turned, [size], &device).unwrap();
+        x.index_copy(0, &x, &x).unwrap();
+        assert_eq!(x.to_vec::<i32>().unwrap(), start);
     }
 }
 
@@ -150,11 +167,11 @@ fn bad_input_is_an_error() {
         let x = random(&[2, 4], 1, &device);
         let short = random(&[3], 1, &device);
         assert!(matches!(
-            nn::rms_norm(&x, &short, 1e-6),
+            nn::rms_norm(&x, Some(&short), 1e-6),
             Err(Error::Shape(_))
         ));
         assert!(matches!(
-            nn::linear(&x, &x.transpose(0, 1).unwrap(), None),
+            nn::linear(&x, x.transpose(0, 1).unwrap(), None),
             Err(Error::Shape(_))
         ));
         assert!(matches!(nn::embedding(&x, &x), Err(Error::DType { .. })));
@@ -209,5 +226,51 @@ fn every_operation_ends_with_a_portable_kernel() {
         }
         let portable = device.with_kernels(KernelPolicy::Portable);
         assert_eq!(portable, device);
+    }
+}
+
+#[test]
+fn sequences_in_pages_equal_each_one_alone() {
+    let mut random = Random::new(1);
+    for device in devices() {
+        let mut tensor = |shape: &[usize]| {
+            let values = random.floats(shape.iter().product());
+            Tensor::from_slice(&values, shape, &device).unwrap()
+        };
+        let (k, v) = (tensor(&[1, 2, 40, 32]), tensor(&[1, 2, 40, 32]));
+        let q = tensor(&[1, 4, 14, 32]);
+        let sequence = |pages: &[usize], cached, new| Sequence {
+            pages: pages.into(),
+            cached,
+            new,
+        };
+        // Pages of 8. The first two sequences share one.
+        let sequences = [
+            sequence(&[3, 0], 8, 4),
+            sequence(&[3], 7, 1),
+            sequence(&[4, 1], 0, 9),
+        ];
+        let pages = Pages::new(8, &sequences, &device).unwrap();
+        let positions = [8, 9, 10, 11, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(pages.positions().to_vec::<i32>().unwrap(), positions);
+        let causal = AttentionOptions::new().causal(true);
+        let together = nn::attention(&q, &k, &v, &causal.clone().pages(pages)).unwrap();
+        let mut first = 0;
+        for Sequence { pages, cached, new } in sequences {
+            let collect = |cache: &Tensor| {
+                let pages: Vec<Tensor> = pages
+                    .iter()
+                    .map(|p| cache.slice(2, p * 8..p * 8 + 8).unwrap())
+                    .collect();
+                let all = nn::cat(&pages.iter().collect::<Vec<_>>(), 2).unwrap();
+                all.slice(2, 0..cached + new).unwrap()
+            };
+            let q = q.slice(2, first..first + new).unwrap();
+            let alone = nn::attention(&q, &collect(&k), &collect(&v), &causal).unwrap();
+            let part = together.slice(2, first..first + new).unwrap();
+            let get = |x: &Tensor| x.to_vec::<f32>().unwrap();
+            close("sequence", &get(&part), &get(&alone), 1e-5);
+            first += new;
+        }
     }
 }

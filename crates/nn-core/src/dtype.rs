@@ -14,19 +14,30 @@ pub enum DType {
     I32,
     /// `true` or `false`, stored as one byte
     Bool,
+    /// 8-bit unsigned integer
+    U8,
+    /// 8-bit signed integer
+    I8,
+    /// 64-bit signed integer
+    I64,
+    /// 8-bit float with 4 exponent bits and no infinity. The largest value is
+    /// 448, and larger ones become NaN. Operations take it only as the codes or
+    /// scales of a quantized weight.
+    F8E4M3,
 }
 
 impl DType {
     /// Bytes per value.
     pub fn size(self) -> usize {
         match self {
+            Self::I64 => 8,
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Bool => 1,
+            Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 => 1,
         }
     }
 
-    /// Whether this is a float type.
+    /// Whether this is a float type that all operations can use.
     pub fn is_float(self) -> bool {
         matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
@@ -71,6 +82,9 @@ element!(f32, F32);
 element!(half::f16, F16);
 element!(half::bf16, BF16);
 element!(i32, I32);
+element!(u8, U8);
+element!(i8, I8);
+element!(i64, I64);
 
 impl private::Sealed for bool {}
 impl Element for bool {

@@ -26,6 +26,12 @@ NN_FN float across_row(float x, F f) {
   return f(x, __shfl_xor_sync(0xffffffff, x, 2));
 }
 
+// What the sink adds to the total, if the largest score is `max`.
+template <typename T>
+NN_FN float sink_weight(const AttentionMemory<T> &m, const AttentionShape &s, int64 row, float max) {
+  return power_of_two(sink_score(m, s, row) * 1.44269504f - max);
+}
+
 // The running result of a warp, which has GROUPS groups of 16 query rows.
 // Each thread has two rows of each group.
 template <int DIM, int GROUPS>
@@ -71,49 +77,55 @@ NN_FN void softmax(float (&score)[GROUPS][COLUMNS][4], Result<DIM, GROUPS> &resu
   }
 }
 
-template <int DIM, int ROWS, int KEYS, typename T>
-NN_FN void flash(const T *query, const T *key, const T *value, T *out, const unsigned char *mask,
-                 const AttentionShape &s, float *sums, float2 *stats, int part_keys) {
+// DIM is the size of the queries and keys, and VALUES that of the values.
+template <int DIM, int VALUES, int ROWS, int KEYS, bool PAGED, typename T>
+NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *sums, float2 *stats,
+                 int part_keys) {
   extern __shared__ __align__(16) unsigned char shared[];
   typedef T Row[DIM];
-  Row *q = (Row *)shared, *k = q + ROWS, *v = k + KEYS;
+  typedef T Value[VALUES];
+  Row *q = (Row *)shared, *k = q + ROWS;
+  Value *v = (Value *)(k + KEYS);
 
-  const int tiles = (s.length + ROWS - 1) / ROWS;
-  const int first = blockIdx.x % tiles * ROWS;
-  const int head = blockIdx.x / tiles % s.heads, batch = blockIdx.x / tiles / s.heads;
-  const int64 block = batch * s.key_batch + head / (s.heads / s.key_heads) * s.key_head;
-  key += block;
-  value += block;
-  const int64 before = ((int64)batch * s.heads + head) * s.length + first;
-  query += before * DIM;
-  out += before * DIM;
-  if (mask) mask += batch * s.mask_batch + head * s.mask_head + (int64)first * s.key_length;
+  const Rows<PAGED> block(m, s, blockIdx.x, gridDim.x, ROWS, ROWS == 64 ? 3 : 4);
+  const T *query = m.query + block.before * DIM, *key = m.key + block.key;
+  const T *value = m.value + block.value;
+  T *out = m.out + block.before * VALUES;
+  const unsigned char *mask = m.mask;
+  if (mask) {
+    const int64 at = block.before / s.length;
+    mask += at / s.heads * s.mask[0] + at % s.heads * s.mask[1] + (int64)block.first * s.key_length;
+  }
 
   const int GROUPS = ROWS / WARPS / 16, COLUMNS = KEYS / 8;
   const int lane = threadIdx.x % 32, r = lane / 4, c = lane % 4 * 2;
   const int warp_row = threadIdx.x / 32 * GROUPS * 16;
-  const int rows = min(ROWS, s.length - first);
+  const int rows = min(ROWS, block.length - block.first), first = block.first;
   const bool active = warp_row < rows;
-  // Row i may see the keys before i + ahead.
-  const int ahead = s.causal ? first + 1 + s.key_length - s.length : s.key_length;
-  const int seen = s.causal ? min(s.key_length, rows - 1 + ahead) : s.key_length;
-  const int begin = blockIdx.y * part_keys, end = min(seen, begin + part_keys);
-  // Every row of this warp sees all keys before this one.
-  const int free = mask ? 0 : s.causal ? min(s.key_length, warp_row + ahead) : s.key_length;
+  const int begin = block.low(s, first) / KEYS * KEYS + blockIdx.y * part_keys;
+  const int end = min(block.high(s, first + rows - 1), begin + part_keys);
+  // Every row of this warp sees all keys between these two.
+  const int free_from = block.low(s, first + min(rows, warp_row + GROUPS * 16) - 1);
+  const int free_to = mask ? 0 : block.high(s, first + warp_row);
   const float scale = s.scale * 1.44269504f;  // for powers of 2, not of e
 
+  // Starts copying the rows of a cache from row `from` on.
+  const auto start_cache = [&](auto to, const T *cache, int64 stride, int from, int size) {
+    start_rows<KEYS>(to, cache, 0, block.key_length - from, 0, size,
+                     [&](int i) { return block.slot(from + i) * (int)stride; });
+  };
   start_tile<ROWS, DIM>(q, query, 0, rows, 0, DIM);
-  if (begin < end) start_tile<KEYS, DIM>(k, key, begin, s.key_length, 0, DIM);
+  if (begin < end) start_cache(k, key, s.key[2], begin, DIM);
   end_copies();
 
-  Result<DIM, GROUPS> result = {};
+  Result<VALUES, GROUPS> result = {};
 #pragma unroll
   for (int g = 0; g < GROUPS; g++) result.max[g][0] = result.max[g][1] = NONE;
 
   for (int start = begin; start < end; start += KEYS) {
     wait_copies<0>();
     __syncthreads();
-    start_tile<KEYS, DIM>(v, value, start, s.key_length, 0, DIM);
+    start_cache(v, value, s.value[2], start, VALUES);
     end_copies();
 
     float score[GROUPS][COLUMNS][4] = {};
@@ -135,22 +147,23 @@ NN_FN void flash(const T *query, const T *key, const T *value, T *out, const uns
 
     wait_copies<0>();
     __syncthreads();
-    if (start + KEYS < end) start_tile<KEYS, DIM>(k, key, start + KEYS, s.key_length, 0, DIM);
+    if (start + KEYS < end) start_cache(k, key, s.key[2], start + KEYS, DIM);
     end_copies();
     if (!active) continue;
 
-    // Only the last few groups need this, unless there is a mask.
-    if (start + KEYS > free) {
+    // Only the first and last few groups need this, unless there is a mask.
+    if (start < free_from || start + KEYS > free_to) {
 #pragma unroll
       for (int g = 0; g < GROUPS; g++) {
 #pragma unroll
         for (int p = 0; p < 4; p++) {
           const int row = warp_row + g * 16 + r + p / 2 * 8;
-          const int limit = s.causal ? min(s.key_length, row + ahead) : s.key_length;
+          const int low = block.low(s, first + row), high = block.high(s, first + row);
 #pragma unroll
           for (int j = 0; j < COLUMNS; j++) {
             const int at = start + j * 8 + c + p % 2;
-            if (at >= limit || (mask && row < rows && !mask[(int64)row * s.key_length + at]))
+            if (at < low || at >= high ||
+                (mask && row < rows && !mask[(int64)row * s.key_length + at]))
               score[g][j][p] = NONE;
           }
         }
@@ -172,7 +185,7 @@ NN_FN void flash(const T *query, const T *key, const T *value, T *out, const uns
         }
       }
 #pragma unroll
-      for (int d = 0; d < DIM; d += 16) {
+      for (int d = 0; d < VALUES; d += 16) {
         unsigned b[4];
         load_right_flipped(b, v, j * 16, d);
 #pragma unroll
@@ -185,27 +198,27 @@ NN_FN void flash(const T *query, const T *key, const T *value, T *out, const uns
   }
   if (!active) return;
 
-  const int64 all_rows = (int64)s.length * s.heads * (gridDim.x / tiles / s.heads);
 #pragma unroll
   for (int g = 0; g < GROUPS; g++) {
 #pragma unroll
     for (int h = 0; h < 2; h++) {
       const int row = warp_row + g * 16 + r + h * 8;
-      const float total = across_row(result.total[g][h], Add());
+      float total = across_row(result.total[g][h], Add());
       if (row >= rows) continue;
       if (sums) {
-        const int64 to = blockIdx.y * all_rows + before + row;
+        const int64 to = blockIdx.y * s.rows + block.before + row;
         if (c == 0) stats[to] = {result.max[g][h] * scale, total};
 #pragma unroll
-        for (int d = 0; d < DIM / 8; d++)
-          *(float2 *)&sums[to * DIM + d * 8 + c] = {result.sum[g][d][h * 2],
+        for (int d = 0; d < VALUES / 8; d++)
+          *(float2 *)&sums[to * VALUES + d * 8 + c] = {result.sum[g][d][h * 2],
                                                     result.sum[g][d][h * 2 + 1]};
         continue;
       }
+      if (m.sink && total > 0.0f) total += sink_weight(m, s, block.before + row, result.max[g][h] * scale);
       const float share = total > 0.0f ? 1.0f / total : 0.0f;
 #pragma unroll
-      for (int d = 0; d < DIM / 8; d++)
-        *(unsigned *)&out[(int64)row * DIM + d * 8 + c] =
+      for (int d = 0; d < VALUES / 8; d++)
+        *(unsigned *)&out[(int64)row * VALUES + d * 8 + c] =
             pack<T>(result.sum[g][d][h * 2] * share, result.sum[g][d][h * 2 + 1] * share);
     }
   }
@@ -213,42 +226,48 @@ NN_FN void flash(const T *query, const T *key, const T *value, T *out, const uns
 
 // Combines the parts of each row. One block computes one row.
 template <typename T>
-NN_FN void join(const float *sums, const float2 *stats, T *out, int64 rows, int parts, int dim) {
+NN_FN void join(const AttentionMemory<T> &m, const AttentionShape &s, const float *sums,
+                const float2 *stats, int parts) {
   const int64 row = blockIdx.x;
   float max = NONE, total = 0.0f;
   for (int i = 0; i < parts; i++)
-    if (stats[i * rows + row].y > 0.0f) max = fmaxf(max, stats[i * rows + row].x);
+    if (stats[i * s.rows + row].y > 0.0f) max = fmaxf(max, stats[i * s.rows + row].x);
   for (int i = 0; i < parts; i++)
-    total += stats[i * rows + row].y * power_of_two(stats[i * rows + row].x - max);
-  for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+    total += stats[i * s.rows + row].y * power_of_two(stats[i * s.rows + row].x - max);
+  if (m.sink && total > 0.0f) total += sink_weight(m, s, row, max);
+  for (int d = threadIdx.x; d < s.value_dim; d += blockDim.x) {
     float sum = 0.0f;
     for (int i = 0; i < parts; i++)
-      sum += sums[(i * rows + row) * dim + d] * power_of_two(stats[i * rows + row].x - max);
-    out[row * dim + d] = from_float<T>(total > 0.0f ? sum / total : 0.0f);
+      sum += sums[(i * s.rows + row) * s.value_dim + d] *
+             power_of_two(stats[i * s.rows + row].x - max);
+    m.out[row * s.value_dim + d] = from_float<T>(total > 0.0f ? sum / total : 0.0f);
   }
 }
 
-#define DEFINE_DIM(NAME, T, DIM, ROWS, KEYS)                                                 \
-  NN_KERNEL nn_attention_flash_##NAME##_##DIM(const T *query, const T *key, const T *value,  \
-                                              T *out, const unsigned char *mask,             \
-                                              AttentionShape s, float *sums, float2 *stats,  \
-                                              int part_keys) {                               \
-    flash<DIM, ROWS, KEYS>(query, key, value, out, mask, s, sums, stats, part_keys);         \
+#define DEFINE_ONE(NAME, T, DIM, VALUES, ROWS, KEYS, PAGED)                                     \
+  NN_KERNEL nn_attention_flash_##NAME(AttentionMemory<T> m, AttentionShape s, float *sums,    \
+                                      float2 *stats, int part_keys) {                         \
+    flash<DIM, VALUES, ROWS, KEYS, PAGED>(m, s, sums, stats, part_keys);                      \
   }
+#define DEFINE_DIM(NAME, T, DIM, VALUES, ROWS, KEYS)                                          \
+  DEFINE_ONE(NAME##_##DIM##_##VALUES, T, DIM, VALUES, ROWS, KEYS, false)                      \
+  DEFINE_ONE(paged_##NAME##_##DIM##_##VALUES, T, DIM, VALUES, ROWS, KEYS, true)
 // The same sizes as `FLASH` in the backend. They leave room for two blocks on
 // each processor where possible, so that one can work while the other waits.
-#define DEFINE(NAME, T)                                                                      \
-  DEFINE_DIM(NAME, T, 32, 128, 64)                                                           \
-  DEFINE_DIM(NAME, T, 64, 128, 64)                                                           \
-  DEFINE_DIM(NAME, T, 80, 128, 64)                                                           \
-  DEFINE_DIM(NAME, T, 96, 128, 64)                                                           \
-  DEFINE_DIM(NAME, T, 128, 64, 64)                                                           \
-  DEFINE_DIM(NAME, T, 160, 64, 32)                                                           \
-  DEFINE_DIM(NAME, T, 192, 64, 32)                                                           \
-  DEFINE_DIM(NAME, T, 256, 64, 64)                                                           \
-  NN_KERNEL nn_attention_flash_join_##NAME(const float *sums, const float2 *stats, T *out,   \
-                                           int64 rows, int parts, int dim) {                 \
-    join(sums, stats, out, rows, parts, dim);                                                \
+#define DEFINE(NAME, T)                                                                       \
+  DEFINE_DIM(NAME, T, 32, 32, 128, 64)                                                        \
+  DEFINE_DIM(NAME, T, 64, 64, 128, 64)                                                        \
+  DEFINE_DIM(NAME, T, 80, 80, 128, 64)                                                        \
+  DEFINE_DIM(NAME, T, 96, 96, 128, 64)                                                        \
+  DEFINE_DIM(NAME, T, 128, 128, 64, 64)                                                       \
+  DEFINE_DIM(NAME, T, 160, 160, 64, 32)                                                       \
+  DEFINE_DIM(NAME, T, 192, 128, 64, 32)                                                       \
+  DEFINE_DIM(NAME, T, 192, 192, 64, 32)                                                       \
+  DEFINE_DIM(NAME, T, 256, 256, 64, 64)                                                       \
+  NN_KERNEL nn_attention_flash_join_##NAME(AttentionMemory<T> m, AttentionShape s,            \
+                                           const float *sums, const float2 *stats,            \
+                                           int parts) {                                       \
+    join(m, s, sums, stats, parts);                                                           \
   }
 DEFINE(f16, half_t)
 DEFINE(bf16, bf16_t)

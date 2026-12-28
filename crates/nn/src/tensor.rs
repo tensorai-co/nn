@@ -60,9 +60,12 @@ impl Tensor {
 
     /// A tensor filled with zeros.
     pub fn zeros(shape: impl Into<Vec<usize>>, dtype: DType, device: &Device) -> Result<Self> {
-        let shape = shape.into();
-        let bytes = vec![0; byte_len(&shape, dtype)?];
-        Self::from_bytes(&bytes, dtype, shape, device)
+        let tensor = Self::uninitialized(shape.into(), dtype, device)?;
+        if !tensor.is_empty() {
+            let bytes = tensor.len() * dtype.size();
+            device.backend().zero(&tensor.buffer, bytes)?;
+        }
+        Ok(tensor)
     }
 
     pub(crate) fn uninitialized(shape: Vec<usize>, dtype: DType, device: &Device) -> Result<Self> {
@@ -180,8 +183,7 @@ impl Tensor {
             )));
         }
         let mut tensor = self.clone();
-        tensor.layout.offset += range.start * self.layout.strides[dim];
-        tensor.layout.shape[dim] = range.len();
+        tensor.layout = self.layout.slice(dim, range);
         Ok(tensor)
     }
 
@@ -210,19 +212,69 @@ impl Tensor {
                 self.shape()
             )));
         }
+        self.fill_from(&source.apart_from(self)?)
+    }
+
+    /// Overwrites the positions `indices` of dimension `dim` with those of
+    /// `source`, in order.
+    ///
+    /// `indices` is `I32` and has one value for each position of `source`.
+    /// Every tensor that shares this memory sees the change. An index outside
+    /// the tensor is an error on the CPU, and is skipped on GPUs.
+    #[doc(alias = "scatter")]
+    pub fn index_copy(&self, dim: usize, indices: &Self, source: &Self) -> Result<()> {
+        self.check_dim(dim)?;
+        self.check_device(source)?;
+        self.check_device(indices)?;
+        for (operation, x, dtype) in [
+            ("index_copy", indices, DType::I32),
+            ("index_copy", source, self.dtype),
+        ] {
+            if x.dtype != dtype {
+                let dtype = x.dtype;
+                return Err(Error::DType { operation, dtype });
+            }
+        }
+        let mut expected = self.shape().to_vec();
+        expected[dim] = indices.len();
+        if source.shape() != expected || indices.shape().len() != 1 {
+            return Err(Error::Shape(format!(
+                "cannot copy {:?} to {:?} of dimension {dim} of {:?}",
+                source.shape(),
+                indices.shape(),
+                self.shape()
+            )));
+        }
+        if source.is_empty() {
+            return Ok(());
+        }
+        let source = source.apart_from(self)?;
+        let indices = indices.apart_from(self)?.contiguous()?;
+        self.device
+            .backend()
+            .index_copy(source.view(), dim, indices.view(), self.view())
+    }
+
+    /// Copies from another tensor of this shape that does not share memory.
+    pub(crate) fn fill_from(&self, source: &Self) -> Result<()> {
+        self.check_device(source)?;
         if self.is_empty() {
             return Ok(());
         }
-        // The two may share memory, so go through a copy.
-        let source = source.copy_to_new(source.dtype)?;
         self.device.backend().copy(source.view(), self.view())
+    }
+
+    /// The same values in other memory than that of `target`.
+    fn apart_from(&self, target: &Self) -> Result<Self> {
+        if self.buffer.is_same(&target.buffer) {
+            return self.copy_to_new(self.dtype);
+        }
+        Ok(self.clone())
     }
 
     fn copy_to_new(&self, dtype: DType) -> Result<Self> {
         let tensor = Self::uninitialized(self.shape().into(), dtype, &self.device)?;
-        if !self.is_empty() {
-            self.device.backend().copy(self.view(), tensor.view())?;
-        }
+        tensor.fill_from(self)?;
         Ok(tensor)
     }
 
@@ -293,7 +345,7 @@ impl Tensor {
         )))
     }
 
-    fn check_dim(&self, dim: usize) -> Result<()> {
+    pub(crate) fn check_dim(&self, dim: usize) -> Result<()> {
         if dim < self.shape().len() {
             return Ok(());
         }

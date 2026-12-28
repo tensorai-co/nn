@@ -94,18 +94,27 @@ NN_FN void wait_copies() {
   asm volatile("cp.async.wait_group %0;" ::"n"(LEFT) : "memory");
 }
 
-// Starts copying a tile. Values outside the matrix become 0.
-template <int ROWS, int DEPTH, typename T>
-NN_FN void start_tile(T (*to)[DEPTH], const T *from, int first, int rows, int start, int dim) {
+// Starts copying a tile. Its rows from `first` to before `last` exist, and
+// row i starts `offset(i)` values into `from`. All other values become 0.
+template <int ROWS, int DEPTH, typename T, typename F>
+NN_FN void start_rows(T (*to)[DEPTH], const T *from, int first, int last, int start, int dim,
+                      F offset) {
   const int steps = DEPTH / 8;  // 8 values are 16 bytes
   for (int i = threadIdx.x; i < ROWS * steps; i += blockDim.x) {
-    const int row = first + i / steps, at = start + i % steps * 8;
-    T *place = part(to, i / steps, i % steps * 8);
-    if (row < rows && at < dim)
-      start_copy(place, &from[(int64)row * dim + at]);
+    const int row = i / steps, at = start + i % steps * 8;
+    T *place = part(to, row, i % steps * 8);
+    if (row >= first && row < last && at < dim)
+      start_copy(place, &from[offset(row) + at]);
     else
       *(uint4 *)place = {0, 0, 0, 0};
   }
+}
+
+// The same for the rows of a packed matrix, from row `first` on.
+template <int ROWS, int DEPTH, typename T>
+NN_FN void start_tile(T (*to)[DEPTH], const T *from, int first, int rows, int start, int dim) {
+  start_rows<ROWS>(to, from, 0, rows - first, start, dim,
+                   [&](int i) { return (int64)(first + i) * dim; });
 }
 
 // Rounds two values and puts them in one register.

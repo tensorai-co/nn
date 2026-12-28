@@ -1,0 +1,75 @@
+use nn_core::{Norm, Result};
+
+use super::{check_dtype, check_float, last, like, shape_error};
+use crate::Tensor;
+
+fn normalize(
+    norm: Norm,
+    name: &'static str,
+    x: &Tensor,
+    [weight, bias]: [Option<&Tensor>; 2],
+    eps: f32,
+) -> Result<Tensor> {
+    check_float(name, x)?;
+    let dim = last(name, x)?;
+    for (what, scale) in [("weight", weight), ("bias", bias)] {
+        let Some(scale) = scale else { continue };
+        check_float(name, scale)?;
+        x.check_device(scale)?;
+        if scale.shape() != [dim] {
+            return shape_error(format!("{what} is {:?}, expected [{dim}]", scale.shape()));
+        }
+    }
+    match (weight, bias) {
+        (Some(weight), Some(bias)) => check_dtype(name, bias, weight.dtype())?,
+        (None, Some(_)) => return shape_error(format!("`{name}` has a bias but no weight")),
+        _ => {}
+    }
+    let x = x.contiguous()?;
+    let weight = weight.map(Tensor::contiguous).transpose()?;
+    let bias = bias.map(Tensor::contiguous).transpose()?;
+    let out = like(&x)?;
+    if !x.is_empty() {
+        x.device().backend().normalize(
+            norm,
+            x.view(),
+            weight.as_ref().map(Tensor::view),
+            bias.as_ref().map(Tensor::view),
+            eps,
+            out.view(),
+        )?;
+    }
+    Ok(out)
+}
+
+/// Root mean square normalization over the last dimension.
+///
+/// Computes `x / sqrt(mean(x * x) + eps) * weight`.
+pub fn rms_norm(x: &Tensor, weight: Option<&Tensor>, eps: f32) -> Result<Tensor> {
+    normalize(Norm::Rms, "rms_norm", x, [weight, None], eps)
+}
+
+/// Layer normalization over the last dimension.
+///
+/// Subtracts the mean, divides by the standard deviation, multiplies by
+/// `weight` and adds `bias`. A bias needs a weight.
+pub fn layer_norm(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f32,
+) -> Result<Tensor> {
+    normalize(Norm::Layer, "layer_norm", x, [weight, bias], eps)
+}
+
+/// Turns the last dimension into probabilities that add up to 1.
+pub fn softmax(x: &Tensor) -> Result<Tensor> {
+    check_float("softmax", x)?;
+    last("softmax", x)?;
+    let x = x.contiguous()?;
+    let out = like(&x)?;
+    if !x.is_empty() {
+        x.device().backend().softmax(x.view(), out.view())?;
+    }
+    Ok(out)
+}

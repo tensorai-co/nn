@@ -90,35 +90,83 @@ fn main() -> nn::Result<()> {
 ```
 
 If there are fewer key heads than query heads, they are shared. This covers
-grouped-query attention.
+grouped-query attention. `AttentionOptions` also has a mask, a sliding window
+and a sink.
+
+To run many sequences of different lengths at once, as a server does, keep them
+in one cache that is divided into pages. `Pages` tells `attention` which pages
+belong to which sequence.
+
+## Quantized weights
+
+Many models are published with weights of 8 or 4 bits. `linear` and
+`grouped_linear` take them directly, so they stay small in memory:
+
+```rust
+use nn::{DType, Device, Format, Quantized, Tensor};
+
+fn main() -> nn::Result<()> {
+    let device = Device::best();
+
+    // 256 x 128 values of 8 bits, with one scale for each 128 x 128 block
+    let codes = Tensor::zeros([256, 128], DType::F8E4M3, &device)?;
+    let scales = Tensor::zeros([2, 1], DType::F32, &device)?;
+    let weight = Quantized::new(Format::F8E4M3, codes, scales, [128, 128])?;
+
+    let x = Tensor::zeros([1, 128], DType::BF16, &device)?;
+    let y = nn::linear(&x, &weight, None)?;
+    assert_eq!(y.shape(), [1, 256]);
+    Ok(())
+}
+```
+
+| Format | Values | Used by |
+|---|---|---|
+| `F8E4M3` | 8-bit floats | FP8 |
+| `F4E2M1` | 4-bit floats | MXFP4, NVFP4 |
+| `I8`, `U8` | 8-bit integers | INT8 |
+| `I4`, `U4` | 4-bit integers | AWQ, GPTQ |
+
+A scale can belong to a row, a group of columns or a block. Only weights are
+quantized. Inputs and results stay in `F32`, `F16` or `BF16`.
 
 ## Operations
 
 | Group | Functions |
 |---|---|
-| Layers | `linear`, `embedding`, `rms_norm`, `attention` |
-| Positions | `rope`, `rope_frequencies` |
-| Activations | `silu`, `swiglu`, `softmax` |
-| Math | `add`, `mul` |
-| Selection | `argmax`, `top_k`, `gather` |
+| Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `attention` |
+| Positions | `rope`, `rope_interleaved`, `rope_frequencies` |
+| Activations | `silu`, `swiglu`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax` |
+| Math | `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul` |
+| Over a dimension | `sum`, `mean`, `max` |
+| Selection | `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat` |
 
-`Linear`, `Embedding` and `RmsNorm` hold weights and call the function of the
-same name.
+`grouped_linear` multiplies each row by its own choice of several weights. A
+mixture of experts needs this.
+
+`Linear`, `Embedding`, `RmsNorm` and `LayerNorm` hold weights and call the
+function of the same name.
+
+[TODO.md](https://github.com/tensorai-co/nn/blob/main/docs/TODO.md) lists what is
+still missing, and what belongs in `nn`.
 
 ## Choose a kernel
 
-A kernel is one way to run an operation. `linear` and `attention` have several:
+A kernel is one way to run an operation. Three operations have several:
 
 | Operation | Kernel | Runs on |
 |---|---|---|
 | `linear` | `cublaslt` | NVIDIA GPUs, if NVIDIA's cuBLAS library is installed |
 | `linear` | `tensor_core` | `F16` and `BF16` on Ampere GPUs and later |
 | `linear` | `portable` | Every GPU |
+| `grouped_linear` | `tensor_core` | `F16` and `BF16` on Ampere GPUs and later |
+| `grouped_linear` | `portable` | Every GPU |
 | `attention` | `flash` | `F16` and `BF16` on Ampere GPUs and later, common head sizes |
 | `attention` | `portable` | Every GPU |
 
-The first one that fits is used. `nn::kernels(&device)` lists them. To compare
-results, or to look for a problem, choose one yourself:
+The first one that fits is used, or `portable` where it is faster for the size at
+hand. `nn::kernels(&device)` lists them. To compare results, or to look for a
+problem, choose one yourself:
 
 ```rust
 use nn::{Device, KernelPolicy};
@@ -137,13 +185,45 @@ better.
 |---|---|---|---|
 | `linear` | 1 × 4096 to 4096 | 0.018 | 0.019 |
 | `linear` | 512 × 4096 to 4096 | 0.064 | 0.065 |
-| `linear` | 2048 × 4096 to 16384 | 1.007 | 1.011 |
-| `attention` | 1 token, 4096 keys | 0.022 | 0.036 |
+| `linear` | 2048 × 4096 to 16384 | 1.008 | 1.011 |
+| `linear`, FP8 weight | 1 × 4096 to 4096 | 0.013 | 0.094 |
+| `linear`, FP8 weight | 512 × 4096 to 4096 | 0.091 | 0.147 |
+| `linear`, FP8 weight | 2048 × 4096 to 4096 | 0.278 | 0.387 |
+| `grouped_linear` | 256 × 2048 to 768, 128 weights | 0.537 | 3.015 |
+| `grouped_linear` | 4096 × 2048 to 768, 128 weights | 1.096 | 14.85 |
+| `attention` | 1 token, 4096 keys | 0.023 | 0.036 |
 | `attention` | 512 tokens, 512 keys | 0.024 | 0.024 |
-| `attention` | 4096 tokens, 4096 keys | 0.727 | 0.664 |
+| `attention` | 4096 tokens, 4096 keys | 0.741 | 0.664 |
+| `attention` | 64 sequences, each 1 token and 1000 keys | 0.455 | 0.728 |
+| `attention` | 8 sequences, each 512 tokens | 0.167 | 0.100 |
+| `argsort` | 32 × 131072 | 0.445 | 0.583 |
+| `softmax` | 4096 × 4096 | 0.047 | 0.054 |
+| `rms_norm` | 4096 × 4096 | 0.031 | 0.021 |
+| `gelu` | 4096 × 4096 | 0.042 | 0.018 |
 
-Attention uses 32 heads of size 128. `linear` uses cuBLASLt here, as PyTorch
-does. Without that library, `tensor_core` takes 0.069, 0.107 and 1.556 ms.
+- **Attention** uses 32 heads of size 128. The rows with several sequences
+  use `Pages` and 8 key heads. PyTorch gets keys that were padded and repeated
+  beforehand.
+- **FP8** has no operation of its own in PyTorch, so there the weight is unpacked
+  before each product.
+- **Grouped products** use the fastest of the ways we tried in PyTorch: `bmm`, or
+  a loop over the weights.
+- **`linear`** uses cuBLASLt here, as PyTorch does. Without that library,
+  `tensor_core` takes 0.063, 0.107 and 1.555 ms for the first three rows.
+
+### A whole model
+
+Tokens per second for gpt-oss-20b on the same GPU, with its published 4-bit
+weights. Higher is better.
+
+| | `nn` | Transformers 5.27.1 |
+|---|---|---|
+| Writing, 1 sequence | 105 | 18 |
+| Writing, 64 sequences | 1155 | 1120 |
+| Reading a prompt of 2048 tokens | 9864 | 4256 |
+
+Hugging Face Transformers ran with its default settings. We have
+not compared with a server such as vLLM yet.
 
 `cargo bench --features cuda` measures every kernel on your own GPU.
 
@@ -170,6 +250,18 @@ cargo test --features cuda    # CPU and GPU
 The tests compare results with PyTorch, and every GPU kernel with the
 CPU version. They have been run on an NVIDIA L40S. Other cards are supported by
 the build, but have not been tested yet.
+
+These models have been run with `nn` and compared with Hugging Face Transformers:
+
+| Model | Weights | Same next token as Transformers in `F32` |
+|---|---|---|
+| Qwen3-0.6B | `F32` | 120 of 120 |
+| Qwen3-30B-A3B | FP8 | 464 of 484 |
+| gpt-oss-20b | MXFP4 | 462 of 480 |
+
+The last two were run in `BF16`, which rounds a little. Transformers in `BF16`
+also differs from its own `F32` result: it has the same next token for 339 of 355
+positions with Qwen3-30B-A3B, and for 339 of 351 with gpt-oss-20b.
 
 ## License
 

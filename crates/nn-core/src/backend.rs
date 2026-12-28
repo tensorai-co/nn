@@ -73,6 +73,11 @@ impl Buffer {
             .downcast_ref()
             .ok_or_else(|| Error::DeviceMismatch("memory belongs to another device".into()))
     }
+
+    /// Whether both are the same memory.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl fmt::Debug for Buffer {
@@ -104,35 +109,180 @@ impl View<'_> {
     }
 }
 
+/// An operation on one tensor, value by value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum Unary {
+    /// `x * sigmoid(x)`
+    Silu,
+    /// `1 / (1 + exp(-x))`
+    Sigmoid,
+    /// `max(x, 0)`
+    Relu,
+    /// The hyperbolic tangent
+    Tanh,
+    /// `e` to the power of `x`
+    Exp,
+    /// `ln(1 + exp(x))`
+    Softplus,
+    /// `x` times the normal distribution up to `x`
+    Gelu,
+    /// `Gelu`, approximated with `tanh`
+    GeluTanh,
+    /// The nearest value from `min` to `max`
+    Clamp {
+        /// The smallest result
+        min: f32,
+        /// The largest result
+        max: f32,
+    },
+    /// `x * scale + offset`
+    Affine {
+        /// Multiplies first
+        scale: f32,
+        /// Added after that
+        offset: f32,
+    },
+}
+
+/// Turns many values into one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reduce {
+    /// The sum
+    Sum,
+    /// The sum divided by the count
+    Mean,
+    /// The largest value, skipping NaN
+    Max,
+}
+
+/// How to normalize a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Norm {
+    /// `x / sqrt(mean(x * x) + eps)`
+    Rms,
+    /// The same, after subtracting the mean
+    Layer,
+}
+
 /// An operation on two tensors, value by value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Binary {
     /// `a + b`
     Add,
+    /// `a - b`
+    Sub,
     /// `a * b`
     Mul,
+    /// `a / b`
+    Div,
     /// `silu(a) * b`
     Swiglu,
+}
+
+/// How the codes of a quantized weight are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Format {
+    /// 8-bit floats, as in `DType::F8E4M3`
+    F8E4M3,
+    /// Signed bytes
+    I8,
+    /// Unsigned bytes
+    U8,
+    /// Signed 4-bit integers, two in each byte, the lower half first
+    I4,
+    /// Unsigned 4-bit integers, packed in the same way
+    U4,
+    /// 4-bit floats packed in the same way: 0, 0.5, 1, 1.5, 2, 3, 4 and 6, and
+    /// the same below 0. MXFP4 and NVFP4 weights use them.
+    F4E2M1,
+}
+
+impl Format {
+    /// Bits for each code.
+    pub fn bits(self) -> usize {
+        match self {
+            Self::F8E4M3 | Self::I8 | Self::U8 => 8,
+            _ => 4,
+        }
+    }
+}
+
+/// Turns codes into values: `(code - zero) * scale * multiplier`.
+#[derive(Debug, Clone, Copy)]
+pub struct Quantization<'a> {
+    /// What the codes are
+    pub format: Format,
+    /// How many rows and columns share a scale. The columns are a multiple of
+    /// 8, or as many as the weight has.
+    pub block: [usize; 2],
+    /// `F32`, `F16`, `BF16` or `F8E4M3`. The shape is that of the weight, with
+    /// the last two dimensions divided by `block` and rounded up.
+    pub scales: View<'a>,
+    /// `I8` or `U8`, shaped like `scales`
+    pub zeros: Option<View<'a>>,
+    /// One more factor for the whole weight
+    pub multiplier: f32,
+}
+
+/// A weight of [`Backend::linear`] or [`Backend::grouped_linear`].
+#[derive(Debug, Clone, Copy)]
+pub struct Weight<'a> {
+    /// The values, or the codes if there is a quantization. Two 4-bit codes
+    /// count as one value here.
+    pub values: View<'a>,
+    /// How to read the codes
+    pub quantization: Option<Quantization<'a>>,
+}
+
+/// Where the keys of several sequences are in one shared cache.
+#[derive(Debug, Clone, Copy)]
+pub struct Pages<'a> {
+    /// Keys in each page
+    pub page_length: usize,
+    /// `I32`, `[sequences, most pages]`: the pages of each sequence in order.
+    /// Page `p` holds the keys from `p * page_length` on.
+    pub table: View<'a>,
+    /// `I32`, `[sequences, 5]`: the first query row of each sequence, how many
+    /// query rows it has, how many keys it has, and its first tile if the rows
+    /// of each sequence are split into tiles of 64 and of 128
+    pub sequences: View<'a>,
+    /// How many tiles of 64 and of 128 rows there are
+    pub tiles: [usize; 2],
+    /// The most keys that a sequence has
+    pub longest: usize,
 }
 
 /// Inputs of [`Backend::attention`].
 #[derive(Debug, Clone, Copy)]
 pub struct Attention<'a> {
-    /// `[batch, heads, length, head_dim]`
+    /// `[batch, heads, length, head_dim]`, packed
     pub query: View<'a>,
-    /// `[batch, key_heads, key_length, head_dim]`. The last two dimensions are
-    /// packed, but there may be gaps between heads, as in part of a cache.
+    /// `[batch, key_heads, key_length, head_dim]`. Only the last dimension is
+    /// packed, because this may be part of a cache.
     pub key: View<'a>,
-    /// Same shape and strides as `key`
+    /// `[batch, key_heads, key_length, value_dim]`, like `key`
     pub value: View<'a>,
     /// `Bool`, viewed as `[batch, heads, length, key_length]`. The first two
     /// strides may be 0. The last two dimensions are packed.
     pub mask: Option<View<'a>>,
+    /// `[batch, heads, length]` with any strides: one more score for each
+    /// query row. It takes part in the softmax, but has no value to add.
+    pub sink: Option<View<'a>>,
     /// Whether a position may only see itself and earlier ones
     pub causal: bool,
+    /// How many of the last keys a position may see, itself included. Only if
+    /// `causal`.
+    pub window: Option<usize>,
     /// Multiplies the scores before the softmax
     pub scale: f32,
+    /// With pages, `batch` is 1, `length` counts the query rows of all
+    /// sequences, and `key_length` is the size of the cache. There is no mask.
+    pub pages: Option<Pages<'a>>,
 }
 
 /// What a device has to provide.
@@ -155,6 +305,8 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn allocate(&self, bytes: usize) -> Result<Buffer>;
     /// Copies bytes to the start of `buffer`.
     fn write(&self, buffer: &Buffer, bytes: &[u8]) -> Result<()>;
+    /// Sets the first `bytes` bytes to 0.
+    fn zero(&self, buffer: &Buffer, bytes: usize) -> Result<()>;
     /// Copies bytes out, starting `offset` bytes in.
     fn read(&self, buffer: &Buffer, offset: usize, bytes: &mut [u8]) -> Result<()>;
     /// Waits for all queued work.
@@ -163,38 +315,77 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// Copies and converts. Both sides may have any strides, but they do not
     /// share memory.
     fn copy(&self, x: View<'_>, out: View<'_>) -> Result<()>;
+    /// Copies `x` into `out`, where position `i` of dimension `dim` goes to
+    /// position `indices[i]`. `indices` is `I32`. Both sides may have any
+    /// strides and have the same type.
+    fn index_copy(&self, x: View<'_>, dim: usize, indices: View<'_>, out: View<'_>) -> Result<()>;
     /// `a` and `b` have the shape of `out` and may have any strides.
     fn binary(&self, operation: Binary, a: View<'_>, b: View<'_>, out: View<'_>) -> Result<()>;
-    /// `x * sigmoid(x)`
-    fn silu(&self, x: View<'_>, out: View<'_>) -> Result<()>;
+    /// Changes each value on its own.
+    fn unary(&self, operation: Unary, x: View<'_>, out: View<'_>) -> Result<()>;
+    /// `x` may have any strides. `out` has its shape without `dim`.
+    fn reduce(&self, operation: Reduce, x: View<'_>, dim: usize, out: View<'_>) -> Result<()>;
+    /// Puts `value` where the `Bool` `mask` is true. `x` and `mask` have the
+    /// shape of `out` and may have any strides.
+    fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f32, out: View<'_>) -> Result<()>;
     /// Over the last dimension.
     fn softmax(&self, x: View<'_>, out: View<'_>) -> Result<()>;
-    /// Over the last dimension. `weight` may have another float type.
-    fn rms_norm(&self, x: View<'_>, weight: View<'_>, eps: f32, out: View<'_>) -> Result<()>;
+    /// Over the last dimension, then `* weight + bias`. Both have the same
+    /// float type, which may differ from that of `x`. A bias comes only with a
+    /// weight.
+    fn normalize(
+        &self,
+        norm: Norm,
+        x: View<'_>,
+        weight: Option<View<'_>>,
+        bias: Option<View<'_>>,
+        eps: f32,
+        out: View<'_>,
+    ) -> Result<()>;
     /// Rows of `weight` picked by the `I32` `ids`.
     fn embedding(&self, ids: View<'_>, weight: View<'_>, out: View<'_>) -> Result<()>;
     /// Values picked along the last dimension by the `I32` `indices`. All
     /// other dimensions match.
     fn gather(&self, x: View<'_>, indices: View<'_>, out: View<'_>) -> Result<()>;
-    /// `x` is `[.., in]`, `weight` is `[out, in]` and `bias` is `[out]`.
+    /// The values of a quantized weight.
+    fn dequantize(&self, weight: Weight<'_>, out: View<'_>) -> Result<()>;
+    /// `x` is `[.., in]`, `weight` is `[out, in]` and `bias` is `[out]`. All
+    /// have the same type, unless the weight is quantized.
     fn linear(
         &self,
         policy: KernelPolicy,
         x: View<'_>,
-        weight: View<'_>,
+        weight: Weight<'_>,
         bias: Option<View<'_>>,
         out: View<'_>,
     ) -> Result<()>;
-    /// `x` is `[batch, heads, length, head_dim]`. `positions` is `I32` and
-    /// `[1 or batch, length]`. `frequencies` is `F32` and `[head_dim / 2]`.
+    /// Row `i` of `x` times the transpose of `weight[groups[i]]`.
+    ///
+    /// `x` is `[count, in]`, `weight` is `[number of groups, out, in]`, and
+    /// `groups` is `I32` and `[count]`.
+    fn grouped_linear(
+        &self,
+        policy: KernelPolicy,
+        x: View<'_>,
+        weight: Weight<'_>,
+        groups: View<'_>,
+        out: View<'_>,
+    ) -> Result<()>;
+    /// `x` is `[batch, heads, length, head_dim]`. Only its last dimension is
+    /// packed. `positions` is `I32` and `[1 or batch, length]`. `frequencies` is `F32`, with one value for each
+    /// pair. Values after the last pair stay the same.
+    ///
+    /// Pairs are neighbors if `interleaved`. Otherwise the first half of the
+    /// rotated values pairs with the second half.
     fn rope(
         &self,
         x: View<'_>,
         positions: View<'_>,
         frequencies: View<'_>,
+        interleaved: bool,
         out: View<'_>,
     ) -> Result<()>;
-    /// `out` has the shape of the query.
+    /// `out` is `[batch, heads, length, value_dim]`.
     fn attention(&self, policy: KernelPolicy, inputs: Attention<'_>, out: View<'_>) -> Result<()>;
     /// `I32` positions of the largest values in the last dimension. The first
     /// one wins a tie.
@@ -202,4 +393,7 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// The largest values in the last dimension and their `I32` positions,
     /// largest first. The first one wins a tie.
     fn top_k(&self, x: View<'_>, values: View<'_>, indices: View<'_>) -> Result<()>;
+    /// The `I32` positions that sort the last dimension. Equal values keep
+    /// their order, and NaN comes last. `x` holds floats or `I32`.
+    fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()>;
 }

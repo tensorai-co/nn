@@ -4,32 +4,35 @@
 // walks over the keys in groups of one key per thread. The largest score so far
 // is tracked, and earlier results are scaled down when it grows, so the full
 // table of scores is never stored.
-template <typename T>
-NN_FN void attention(const T *query, const T *key, const T *value, T *out,
-                     const unsigned char *mask, const AttentionShape &s) {
-  __shared__ float shared[128], weights[128], q[512];
-  const int row = blockIdx.x % s.length;
-  const int head = blockIdx.x / s.length % s.heads, batch = blockIdx.x / s.length / s.heads;
-  const int64 block = batch * s.key_batch + head / (s.heads / s.key_heads) * s.key_head;
-  key += block;
-  value += block;
-  query += (int64)blockIdx.x * s.dim;
-  out += (int64)blockIdx.x * s.dim;
-  if (mask) mask += batch * s.mask_batch + head * s.mask_head + (int64)row * s.key_length;
-  const int seen = s.causal ? row + 1 + s.key_length - s.length : s.key_length;
-  const int threads = blockDim.x, me = threadIdx.x;
+#define THREADS 128
+#define LARGEST 1024  // `LARGEST_HEAD` in the backend
 
-  for (int i = me; i < s.dim; i += threads) q[i] = to_float(query[i]);
+template <bool PAGED, typename T>
+NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
+  __shared__ float shared[THREADS], weights[THREADS], q[LARGEST];
+  const Rows<PAGED> rows(m, s, blockIdx.x, gridDim.x, 1, 0);
+  const T *query = m.query + rows.before * s.dim, *key = m.key + rows.key;
+  const T *value = m.value + rows.value;
+  const unsigned char *mask = m.mask;
+  if (mask) {
+    const int64 block = rows.before / s.length;
+    mask += block / s.heads * s.mask[0] + block % s.heads * s.mask[1] + (int64)rows.first * s.key_length;
+  }
+  const int me = threadIdx.x, end = rows.high(s, rows.first);
+
+  for (int i = me; i < s.dim; i += THREADS) q[i] = to_float(query[i]);
   __syncthreads();
 
-  float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // one for each value this thread owns
+  float sums[LARGEST / THREADS] = {};  // one for each value this thread owns
   float max = -INFINITY, total = 0.0f;
-  for (int start = 0; start < seen; start += threads) {
+  for (int start = rows.low(s, rows.first); start < end; start += THREADS) {
     const int j = start + me;
+    const bool visible = j < end && (!mask || mask[j]);
+    const int64 slot = visible ? rows.slot(j) : 0;
     float score = -INFINITY;
-    if (j < seen && (!mask || mask[j])) {
+    if (visible) {
       score = 0.0f;
-      for (int i = 0; i < s.dim; i++) score += q[i] * to_float(key[(int64)j * s.dim + i]);
+      for (int i = 0; i < s.dim; i++) score += q[i] * to_float(key[slot * s.key[2] + i]);
       score *= s.scale;
     }
     const float new_max = fmaxf(max, combine(shared, score, Max()));
@@ -40,21 +43,26 @@ NN_FN void attention(const T *query, const T *key, const T *value, T *out,
     total = total * shrink + combine(shared, weight, Add());
     weights[me] = weight;
     __syncthreads();
-    const int group = min(threads, seen - start);
-    for (int d = me, n = 0; d < s.dim; d += threads, n++) {
-      float sum = 0.0f;
-      for (int i = 0; i < group; i++) sum += weights[i] * to_float(value[(int64)(start + i) * s.dim + d]);
-      sums[n] = sums[n] * shrink + sum;
+    const int group = min(THREADS, end - start);
+    float added[LARGEST / THREADS] = {};
+    for (int i = 0; i < group; i++) {
+      const T *from = value + rows.slot(start + i) * s.value[2];
+      for (int d = me, n = 0; d < s.value_dim; d += THREADS, n++)
+        added[n] += weights[i] * to_float(from[d]);
     }
+    for (int n = 0; n < LARGEST / THREADS; n++) sums[n] = sums[n] * shrink + added[n];
     __syncthreads();
   }
-  for (int d = me, n = 0; d < s.dim; d += threads, n++)
-    out[d] = from_float<T>(total > 0.0f ? sums[n] / total : 0.0f);
+  if (m.sink && total > 0.0f) total += expf(sink_score(m, s, rows.before) - max);
+  for (int d = me, n = 0; d < s.value_dim; d += THREADS, n++)
+    m.out[rows.before * s.value_dim + d] = from_float<T>(total > 0.0f ? sums[n] / total : 0.0f);
 }
 
-#define DEFINE(NAME, T)                                                                      \
-  NN_KERNEL nn_attention_##NAME(const T *query, const T *key, const T *value, T *out,        \
-                                const unsigned char *mask, AttentionShape s) {               \
-    attention(query, key, value, out, mask, s);                                              \
+#define DEFINE(NAME, T)                                                          \
+  NN_KERNEL nn_attention_##NAME(AttentionMemory<T> m, AttentionShape s) {        \
+    attention<false>(m, s);                                                      \
+  }                                                                              \
+  NN_KERNEL nn_attention_paged_##NAME(AttentionMemory<T> m, AttentionShape s) {  \
+    attention<true>(m, s);                                                       \
   }
 NN_FOR_FLOATS(DEFINE)

@@ -192,6 +192,14 @@ impl Context {
         self.api.check("cuMemcpyDtoDAsync", code)
     }
 
+    /// Queues setting bytes to 0.
+    pub fn zero(&self, to: Address, bytes: usize) -> Result<()> {
+        self.enter()?;
+        // SAFETY: the caller has checked the range.
+        let code = unsafe { (self.api.memory_set)(to, 0, bytes, self.stream) };
+        self.api.check("cuMemsetD8Async", code)
+    }
+
     /// Whether a kernel file has code that runs on this GPU.
     pub fn has(&self, module: &'static str) -> bool {
         self.enter().is_ok() && self.module(module).is_ok()

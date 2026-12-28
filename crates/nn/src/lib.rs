@@ -5,13 +5,19 @@
 mod device;
 mod layers;
 mod ops;
+mod pages;
+mod quantized;
 mod tensor;
 
 pub use device::{Device, kernels};
-pub use layers::{Embedding, Linear, RmsNorm};
-pub use nn_core::{DType, DeviceKind, Element, Error, KernelInfo, KernelPolicy, Result};
+pub use layers::{Embedding, LayerNorm, Linear, RmsNorm};
+pub use nn_core::{DType, DeviceKind, Element, Error, Format, KernelInfo, KernelPolicy, Result};
 pub use ops::{
-    AttentionOptions, add, argmax, attention, embedding, gather, linear, mul, rms_norm, rope,
-    rope_frequencies, silu, softmax, swiglu, top_k,
+    AttentionOptions, add, affine, argmax, argsort, attention, cat, clamp, div, embedding, exp,
+    gather, gelu, gelu_tanh, grouped_linear, layer_norm, linear, masked_fill, matmul, max, mean,
+    mul, relu, rms_norm, rope, rope_frequencies, rope_interleaved, sigmoid, silu, softmax,
+    softplus, sub, sum, swiglu, tanh, top_k,
 };
+pub use pages::{Pages, Sequence};
+pub use quantized::{Quantized, Weight};
 pub use tensor::Tensor;

@@ -9,7 +9,10 @@ mod dtype;
 mod error;
 mod layout;
 
-pub use backend::{Attention, Backend, Binary, Buffer, DeviceKind, KernelInfo, KernelPolicy, View};
+pub use backend::{
+    Attention, Backend, Binary, Buffer, DeviceKind, Format, KernelInfo, KernelPolicy, Norm, Pages,
+    Quantization, Reduce, Unary, View, Weight,
+};
 pub use dtype::{DType, Element};
 pub use error::{Error, Result};
 pub use layout::Layout;

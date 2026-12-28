@@ -1,15 +1,18 @@
-use crate::{Result, Tensor, embedding, linear, rms_norm};
+use crate::{Result, Tensor, Weight, embedding, layer_norm, linear, rms_norm};
 
 /// A linear layer: a weight and an optional bias.
 #[derive(Debug, Clone)]
 pub struct Linear {
-    weight: Tensor,
+    weight: Weight,
     bias: Option<Tensor>,
 }
 
 impl Linear {
     /// `weight` is `[out, in]` and `bias` is `[out]`.
-    pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
+    ///
+    /// `weight` is a [`Tensor`] or [`Quantized`](crate::Quantized).
+    pub fn new(weight: impl Into<Weight>, bias: Option<Tensor>) -> Self {
+        let weight = weight.into();
         Self { weight, bias }
     }
 
@@ -34,7 +37,28 @@ impl RmsNorm {
 
     /// Calls [`rms_norm`].
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        rms_norm(x, &self.weight, self.eps)
+        rms_norm(x, Some(&self.weight), self.eps)
+    }
+}
+
+/// A layer normalization layer.
+#[derive(Debug, Clone)]
+pub struct LayerNorm {
+    weight: Tensor,
+    bias: Option<Tensor>,
+    eps: f32,
+}
+
+impl LayerNorm {
+    /// `weight` and `bias` have one value for each value in the last
+    /// dimension.
+    pub fn new(weight: Tensor, bias: Option<Tensor>, eps: f32) -> Self {
+        Self { weight, bias, eps }
+    }
+
+    /// Calls [`layer_norm`].
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        layer_norm(x, Some(&self.weight), self.bias.as_ref(), self.eps)
     }
 }
 

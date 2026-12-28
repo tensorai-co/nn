@@ -1,0 +1,166 @@
+# TODO
+
+What `nn` can do today, what is missing, and what will stay out.
+
+The goal is to have the operations ready before work on model code (`llm`)
+starts. The numbers come from counting what published models use, in December
+2026. [How this was counted](#how-this-was-counted) explains them.
+
+## What belongs in nn
+
+An operation is added when all three are true:
+
+1. **It is general.** It takes tensors and plain numbers, never a model's
+   settings. An image or audio model could use it unchanged.
+2. **It is in demand.** At least three model families from different makers use
+   it, or a widely used weight format needs it.
+3. **It adds something.** It cannot be built from existing operations, or
+   building it that way is clearly slower.
+
+If only the second and third are true, look for the general operation inside
+it. For example, many models choose experts in their own way, but all of them
+then multiply groups of rows by different weights. Only that part belongs here.
+
+## What works today
+
+- **Layers:** `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`,
+  `attention`
+- **Positions:** `rope`, `rope_interleaved`
+- **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
+  `sum`, `mean`, `max`, `softmax`
+- **Activations:** `silu`, `swiglu`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,
+  `tanh`, `softplus`
+- **Selection:** `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat`
+- **Tensors:** `reshape`, `transpose`, `slice`, `copy_from`, `index_copy`, `cast`
+- **Float types:** `F32`, `F16`, `BF16`
+- **Weights:** also FP8, `I8`, `U8`, `I4`, `U4` and 4-bit floats, with scales
+
+Three models have been run and compared with Hugging Face: Qwen3-0.6B,
+Qwen3-30B-A3B in FP8, and gpt-oss-20b in MXFP4.
+
+## Stage 1: before `llm` starts
+
+Done. "New families" is how many of the 58 text-model families added since
+October 2025 use something.
+
+- [x] **Quantized weights in `linear`.** `Weight` holds plain or quantized
+      values, so model code stays the same for both.
+- [x] **Sequences of different lengths in `attention`,** with keys in cache pages
+      that are not next to each other. `Pages` describes them. Which request owns
+      which page is decided elsewhere.
+- [x] **Attention:** keys and values of different sizes (13 new families), heads
+      up to 1024, a sliding window (30) and a sink (8)
+- [x] **Positions:** `rope` on part of a head (14) and with neighboring pairs (11)
+- [x] **Mixture of experts** (41): `grouped_linear` and `argsort`
+- [x] **Basic math:** everything on the first version of this list
+- [x] **Quantized weights:** FP8, 4-bit floats, and 4-bit and 8-bit integers, with
+      a scale for each row, group or block
+- [x] **New types:** `U8`, `I8`, `I64` and `F8_E4M3`
+
+`index_add` was on the list and is not needed. `grouped_linear` takes rows in any
+order, so its results are already in the right places.
+
+## Stage 2: for the newest models and larger ones
+
+`llm` can start without these.
+
+- [ ] **Sparse attention**, where each position sees only a list of chosen keys.
+      13 new families, among them DeepSeek, GLM, Qwen and Mistral. The general
+      form is an extra input to `attention`: the positions to look at. How a
+      model chooses them stays out.
+- [ ] **Gated delta attention**, which keeps a fixed-size state instead of a
+      growing cache. 10 new families, among them Qwen3.5, Qwen4 and Kimi Linear.
+- [ ] **`causal_conv1d`**, a short convolution over the last few positions. 16 new
+      families, including all of those with gated delta attention.
+- [ ] **Several GPUs:** `all_reduce`, `all_gather`, and direct copies from one GPU
+      to another. Today a copy goes through main memory.
+- [ ] **Building blocks for sampling:** `sort`, `cumsum`, `log_softmax` and random
+      numbers. The rules, such as temperature and top-p, stay out.
+- [ ] **GGUF weight types**, such as `Q8_0` and `Q4_K`. 43% of downloads are GGUF
+      files, mostly for running models on one's own computer. Reading the files
+      belongs in `gguf`. Only the math belongs here.
+- [ ] **FP8 cache:** `attention` with keys and values stored in 8 bits.
+
+## Speed
+
+- [ ] `grouped_linear` with a few rows for each matrix. This is the usual case when
+      a server writes text. With 4-bit weights it reads memory at less than half
+      the speed of the card, because it reads 16 bytes of a row at a time.
+- [ ] Compare a whole model with vLLM, not only with Transformers.
+- [ ] A real FP8 matrix product. Today FP8 weights become `BF16` first. Ada and
+      later can multiply FP8 directly, but then the inputs must be FP8 too, which
+      changes the results a little.
+- [ ] `linear` with quantized weights needs memory for the unpacked weight while
+      it runs, if cuBLASLt is used. `tensor_core` does not, but is slower.
+- [ ] Simple math on large tensors, such as `gelu` and `rms_norm`, takes 1.5 to 2.3
+      times as long as in PyTorch.
+- [ ] `attention` is about 10% slower than PyTorch on an L40S for 4096 tokens.
+- [ ] `attention` with `Pages` takes about 1.7 times as long as PyTorch without
+      pages when several prompts are read at once.
+- [ ] A fast `attention` for more head sizes. Others use the portable version,
+      which can be over 100 times slower. Latent attention (576 and 512) is one
+      of them.
+- [ ] Measure how much time goes into starting GPU work. One token takes hundreds
+      of small GPU calls. If it is a lot, merge operations that always follow each
+      other.
+- [ ] Load weights faster: copy them to the GPU in the background, from memory
+      that the GPU can read directly.
+- [ ] Fast CPU versions. The CPU code is meant for checking results.
+
+## Cards and platforms
+
+- [x] NVIDIA L40S (Ada), Linux x86-64
+- [ ] Ampere: A40, A100
+- [ ] Hopper: H100, with FlashAttention-3 as the model for a faster `attention`
+- [ ] Blackwell: RTX PRO 4000, B200, B300
+- [ ] AMD cards through HIP
+- [ ] Linux on ARM, and Windows
+- [ ] Automatic checks on GitHub that the code compiles on each platform
+
+## What stays out
+
+| Feature | New families | Why | Where |
+|---|---|---|---|
+| Hyper-connections | 6 | Every maker's version differs. `linear`, `sigmoid`, `sum` and `div` are enough to build them | `llm` |
+| Rules that choose experts | 41 | Different in each model | `llm` |
+| Rules that choose keys for sparse attention | 13 | Different in each model | `llm` |
+| Latent attention as one function | 13 | `linear` and `attention` are enough, once keys and values may differ in size | `llm` |
+| A separate embedding for each layer | 4 | `embedding` already does it | `llm` |
+| Learned bias by distance, attention over earlier layers | 2 | One maker | `llm` |
+| Temperature, top-p, stop words | | About text, not math | `llm` |
+| Cache pages, request queues | | About serving | `llm` or `ollm` |
+| Reading weight files | | Not math | `safetensors`, `gguf` |
+| Gradients, optimizers | | `nn` runs models and does not train them | |
+
+Not planned, because no new family uses them:
+
+- **Mamba:** 7 older families. Nemotron-H is the most used, at 1% of downloads.
+  Add it if someone needs it.
+- **ALiBi positions:** 3 older families: Bloom, Falcon and MPT.
+
+## When an item is done
+
+1. It gives the same answer as PyTorch, on the CPU and on the GPU.
+2. Every GPU version gives the same answer as the CPU, for each float type and
+   for awkward sizes.
+3. A model that needs it gives the same output as the reference.
+4. If speed is the point, `cargo bench` measures it.
+
+## How this was counted
+
+- **Operations:** by searching the model code in
+  [Hugging Face Transformers](https://github.com/huggingface/transformers)
+  (commit `4c65d3e`, 28 December 2026). Of the 87 families added since October
+  2025, 58 are for text. Image, audio and document models were left out.
+- **Downloads:** the 2000 most downloaded text-generation models on the
+  [Hugging Face Hub](https://huggingface.co/models?pipeline_tag=text-generation&sort=downloads),
+  over the last month. 40% of the downloads do not say what kind of model they
+  are, mostly GGUF files. "About half" above refers to the others.
+- **Serving:** by reading the code of [vLLM](https://github.com/vllm-project/vllm)
+  and [FlashAttention](https://github.com/Dao-AILab/flash-attention), and vLLM's
+  notes on [attention](https://docs.vllm.ai/en/latest/design/attention_backends/)
+  and the [FP8 cache](https://vllm.ai/blog/fp8-kvcache).
+
+The search looks for names and patterns in the code, so a count can be off by a
+few. Some families only support a feature and do not always use it. Closely
+related models count as separate families.

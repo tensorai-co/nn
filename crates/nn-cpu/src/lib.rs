@@ -9,7 +9,7 @@ use std::sync::{PoisonError, RwLock};
 use half::{bf16, f16};
 use nn_core::{
     Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, KernelInfo, KernelPolicy, Layout,
-    Result, View,
+    Norm, Reduce, Result, Unary, View, Weight,
 };
 use rayon::prelude::*;
 
@@ -70,8 +70,22 @@ fn load_f32(view: View<'_>) -> Result<Vec<f32>> {
         DType::F32 => collect(values::<f32>(bytes), view.layout, |v| v),
         DType::F16 => collect(values::<f16>(bytes), view.layout, f16::to_f32),
         DType::BF16 => collect(values::<bf16>(bytes), view.layout, bf16::to_f32),
-        DType::I32 => collect(values::<i32>(bytes), view.layout, |v| v as f32),
+        DType::F8E4M3 => collect(bytes, view.layout, ops::from_e4m3),
         _ => collect(bytes, view.layout, |v| f32::from(v != 0)),
+    })
+}
+
+/// Reads any type. `f64` holds everything but very large `I64` exactly.
+fn load_f64(view: View<'_>) -> Result<Vec<f64>> {
+    let layout = view.layout;
+    if !matches!(view.dtype, DType::I32 | DType::I64 | DType::U8 | DType::I8) {
+        return Ok(load_f32(view)?.into_iter().map(f64::from).collect());
+    }
+    with_bytes(view.buffer, |bytes| match view.dtype {
+        DType::I32 => collect(values::<i32>(bytes), layout, f64::from),
+        DType::I64 => collect(values::<i64>(bytes), layout, |v| v as f64),
+        DType::I8 => collect(values::<i8>(bytes), layout, f64::from),
+        _ => collect(bytes, layout, f64::from),
     })
 }
 
@@ -85,9 +99,24 @@ fn store_f32(view: View<'_>, from: &[f32]) -> Result<()> {
     with_bytes_mut(view.buffer, |bytes| match view.dtype {
         DType::F32 => scatter(values_mut::<f32>(bytes), view.layout, from, |v| v),
         DType::F16 => scatter(values_mut::<f16>(bytes), view.layout, from, f16::from_f32),
-        DType::BF16 => scatter(values_mut::<bf16>(bytes), view.layout, from, bf16::from_f32),
-        DType::I32 => scatter(values_mut::<i32>(bytes), view.layout, from, |v| v as i32),
-        _ => scatter(bytes, view.layout, from, |v| u8::from(v != 0.0)),
+        _ => scatter(values_mut::<bf16>(bytes), view.layout, from, bf16::from_f32),
+    })
+}
+
+/// Writes any type. Values that do not fit an integer become the nearest one.
+fn store_f64(view: View<'_>, from: &[f64]) -> Result<()> {
+    let layout = view.layout;
+    if view.dtype.is_float() {
+        let from: Vec<f32> = from.iter().map(|&v| v as f32).collect();
+        return store_f32(view, &from);
+    }
+    with_bytes_mut(view.buffer, |bytes| match view.dtype {
+        DType::I32 => scatter(values_mut::<i32>(bytes), layout, from, |v| v as i32),
+        DType::I64 => scatter(values_mut::<i64>(bytes), layout, from, |v| v as i64),
+        DType::I8 => scatter(values_mut::<i8>(bytes), layout, from, |v| v as i8),
+        DType::U8 => scatter(bytes, layout, from, |v| v as u8),
+        DType::F8E4M3 => scatter(bytes, layout, from, |v| ops::to_e4m3(v as f32)),
+        _ => scatter(bytes, layout, from, |v| u8::from(v != 0.0)),
     })
 }
 
@@ -115,6 +144,51 @@ fn index(value: i32, size: usize) -> Result<usize> {
         .ok_or_else(|| Error::Index(format!("index {value} is outside 0..{size}")))
 }
 
+/// Calls `f` with a function that writes the values of one row of a weight.
+fn with_rows<R>(weight: Weight<'_>, f: impl FnOnce(&ops::Row<'_>) -> R) -> Result<R> {
+    fn read<T: Copy>(from: &[T], start: usize, to: &mut [f32], convert: impl Fn(T) -> f32) {
+        for (to, &from) in to.iter_mut().zip(&from[start..]) {
+            *to = convert(from);
+        }
+    }
+    let offset = weight.values.layout.offset;
+    let Some(quantization) = weight.quantization else {
+        return with_bytes(weight.values.buffer, |bytes| match weight.values.dtype {
+            DType::F32 => f(&|row, to| {
+                read(values::<f32>(bytes), offset + row * to.len(), to, |v| v);
+            }),
+            DType::F16 => f(&|row, to| {
+                let start = offset + row * to.len();
+                read(values::<f16>(bytes), start, to, f16::to_f32);
+            }),
+            _ => f(&|row, to| {
+                let start = offset + row * to.len();
+                read(values::<bf16>(bytes), start, to, bf16::to_f32);
+            }),
+        });
+    };
+    let shape = quantization.scales.shape();
+    let [scale_rows, scale_columns] = [shape[shape.len() - 2], shape[shape.len() - 1]];
+    let scales = load_f32(quantization.scales)?;
+    let zeros = quantization.zeros.map(load_f64).transpose()?;
+    let values = weight.values.shape();
+    let rows = values[values.len() - 2];
+    let [block_rows, block_columns] = quantization.block;
+    with_bytes(weight.values.buffer, |bytes| {
+        f(&|row, to| {
+            let start = offset + row * (to.len() * quantization.format.bits() / 8);
+            // The rows of all matrices are counted, and so are their scales.
+            let scale_row = row / rows * scale_rows + row % rows / block_rows;
+            for (i, to) in to.iter_mut().enumerate() {
+                let scale = scale_row * scale_columns + i / block_columns;
+                let zero = zeros.as_ref().map_or(0.0, |zeros| zeros[scale] as f32);
+                let code = ops::code(quantization.format, &bytes[start..], i);
+                *to = (code - zero) * (scales[scale] * quantization.multiplier);
+            }
+        })
+    })
+}
+
 impl Backend for Cpu {
     fn kind(&self) -> DeviceKind {
         DeviceKind::Cpu
@@ -133,7 +207,7 @@ impl Backend for Cpu {
     }
 
     fn kernels(&self) -> Vec<KernelInfo> {
-        ["linear", "attention"]
+        ["linear", "grouped_linear", "attention"]
             .map(|operation| {
                 KernelInfo::new(
                     operation,
@@ -159,6 +233,10 @@ impl Backend for Cpu {
         with_bytes_mut(buffer, |to| to[..bytes.len()].copy_from_slice(bytes))
     }
 
+    fn zero(&self, buffer: &Buffer, bytes: usize) -> Result<()> {
+        with_bytes_mut(buffer, |to| to[..bytes].fill(0))
+    }
+
     fn read(&self, buffer: &Buffer, offset: usize, bytes: &mut [u8]) -> Result<()> {
         with_bytes(buffer, |from| {
             bytes.copy_from_slice(&from[offset..offset + bytes.len()]);
@@ -171,20 +249,36 @@ impl Backend for Cpu {
 
     fn copy(&self, x: View<'_>, out: View<'_>) -> Result<()> {
         if x.dtype != out.dtype {
-            return store_f32(out, &load_f32(x)?);
+            return store_f64(out, &load_f64(x)?);
         }
         match x.dtype.size() {
+            8 => copy_raw::<u64>(x, out),
             4 => copy_raw::<u32>(x, out),
             2 => copy_raw::<u16>(x, out),
             _ => copy_raw::<u8>(x, out),
         }
     }
 
+    fn index_copy(&self, x: View<'_>, dim: usize, indices: View<'_>, out: View<'_>) -> Result<()> {
+        for (i, to) in load_i32(indices)?.into_iter().enumerate() {
+            let to = index(to, out.shape()[dim])?;
+            let (from, to) = (
+                x.layout.slice(dim, i..i + 1),
+                out.layout.slice(dim, to..to + 1),
+            );
+            let (from, to) = (View { layout: &from, ..x }, View { layout: &to, ..out });
+            self.copy(from, to)?;
+        }
+        Ok(())
+    }
+
     fn binary(&self, operation: Binary, a: View<'_>, b: View<'_>, out: View<'_>) -> Result<()> {
         let (a, b) = (load_f32(a)?, load_f32(b)?);
         let apply = match operation {
             Binary::Add => |a, b| a + b,
+            Binary::Sub => |a, b| a - b,
             Binary::Mul => |a, b| a * b,
+            Binary::Div => |a, b| a / b,
             Binary::Swiglu => |a, b| ops::silu(a) * b,
             _ => return Err(Error::NoKernel(format!("no CPU kernel for {operation:?}"))),
         };
@@ -192,8 +286,41 @@ impl Backend for Cpu {
         store_f32(out, &values)
     }
 
-    fn silu(&self, x: View<'_>, out: View<'_>) -> Result<()> {
-        let values: Vec<f32> = load_f32(x)?.into_iter().map(ops::silu).collect();
+    fn unary(&self, operation: Unary, x: View<'_>, out: View<'_>) -> Result<()> {
+        let mut values = load_f32(x)?;
+        let apply = |v| ops::unary(operation, v);
+        values.par_iter_mut().for_each(|v| *v = apply(*v));
+        store_f32(out, &values)
+    }
+
+    fn reduce(&self, operation: Reduce, x: View<'_>, dim: usize, out: View<'_>) -> Result<()> {
+        // Work along the last dimension.
+        let mut layout = x.layout.clone();
+        let (size, stride) = (layout.shape.remove(dim), layout.strides.remove(dim));
+        layout.shape.push(size);
+        layout.strides.push(stride);
+        let x = View {
+            layout: &layout,
+            ..x
+        };
+        let values: Vec<f32> = load_f32(x)?
+            .par_chunks(size)
+            .map(|row| match operation {
+                Reduce::Sum => row.iter().sum(),
+                Reduce::Mean => row.iter().sum::<f32>() / size as f32,
+                _ => row.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            })
+            .collect();
+        store_f32(out, &values)
+    }
+
+    fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f32, out: View<'_>) -> Result<()> {
+        let mut values = load_f32(x)?;
+        for (v, masked) in values.iter_mut().zip(load_f32(mask)?) {
+            if masked != 0.0 {
+                *v = value;
+            }
+        }
         store_f32(out, &values)
     }
 
@@ -205,14 +332,28 @@ impl Backend for Cpu {
         store_f32(out, &values)
     }
 
-    fn rms_norm(&self, x: View<'_>, weight: View<'_>, eps: f32, out: View<'_>) -> Result<()> {
+    fn normalize(
+        &self,
+        norm: Norm,
+        x: View<'_>,
+        weight: Option<View<'_>>,
+        bias: Option<View<'_>>,
+        eps: f32,
+        out: View<'_>,
+    ) -> Result<()> {
         let mut values = load_f32(x)?;
-        let weight = load_f32(weight)?;
+        let weight = weight.map(load_f32).transpose()?;
+        let bias = bias.map(load_f32).transpose()?;
         values.par_chunks_mut(x.last().max(1)).for_each(|row| {
+            if norm == Norm::Layer {
+                let mean = row.iter().sum::<f32>() / row.len() as f32;
+                row.iter_mut().for_each(|v| *v -= mean);
+            }
             let mean = ops::dot(row, row) / row.len() as f32;
             let scale = (mean + eps).sqrt().recip();
-            for (value, weight) in row.iter_mut().zip(&weight) {
-                *value *= scale * weight;
+            for (i, value) in row.iter_mut().enumerate() {
+                *value *= scale * weight.as_ref().map_or(1.0, |w| w[i]);
+                *value += bias.as_ref().map_or(0.0, |b| b[i]);
             }
         });
         store_f32(out, &values)
@@ -250,35 +391,30 @@ impl Backend for Cpu {
         store_f32(out, &picked)
     }
 
+    fn dequantize(&self, weight: Weight<'_>, out: View<'_>) -> Result<()> {
+        let dim = out.last();
+        let values = with_rows(weight, |row| {
+            let mut values = vec![0.0; out.layout.len()];
+            let rows = values.par_chunks_mut(dim).enumerate();
+            rows.for_each(|(i, values)| row(i, values));
+            values
+        })?;
+        store_f32(out, &values)
+    }
+
     fn linear(
         &self,
         _: KernelPolicy,
         x: View<'_>,
-        weight: View<'_>,
+        weight: Weight<'_>,
         bias: Option<View<'_>>,
         out: View<'_>,
     ) -> Result<()> {
+        let (dim, rows) = (x.last(), out.last());
         let x = load_f32(x)?;
         let bias = bias.map(load_f32).transpose()?;
-        let [rows, dim] = [weight.shape()[0], weight.shape()[1]];
-        let range = weight.layout.offset..weight.layout.offset + rows * dim;
-        let mut values = with_bytes(weight.buffer, |bytes| match weight.dtype {
-            DType::F32 => ops::linear(&x, &self::values::<f32>(bytes)[range], rows, dim, |v| v),
-            DType::F16 => ops::linear(
-                &x,
-                &self::values::<f16>(bytes)[range],
-                rows,
-                dim,
-                f16::to_f32,
-            ),
-            _ => ops::linear(
-                &x,
-                &self::values::<bf16>(bytes)[range],
-                rows,
-                dim,
-                bf16::to_f32,
-            ),
-        })?;
+        let groups = vec![0; x.len() / dim];
+        let mut values = with_rows(weight, |row| ops::linear(&x, dim, &groups, rows, row))?;
         if let Some(bias) = bias {
             for row in values.chunks_mut(rows) {
                 row.iter_mut().zip(&bias).for_each(|(v, b)| *v += b);
@@ -287,11 +423,31 @@ impl Backend for Cpu {
         store_f32(out, &values)
     }
 
+    fn grouped_linear(
+        &self,
+        _: KernelPolicy,
+        x: View<'_>,
+        weight: Weight<'_>,
+        groups: View<'_>,
+        out: View<'_>,
+    ) -> Result<()> {
+        let count = weight.values.shape()[0];
+        let groups = load_i32(groups)?
+            .into_iter()
+            .map(|group| index(group, count))
+            .collect::<Result<Vec<_>>>()?;
+        let (dim, rows) = (x.last(), out.last());
+        let x = load_f32(x)?;
+        let values = with_rows(weight, |row| ops::linear(&x, dim, &groups, rows, row))?;
+        store_f32(out, &values)
+    }
+
     fn rope(
         &self,
         x: View<'_>,
         positions: View<'_>,
         frequencies: View<'_>,
+        interleaved: bool,
         out: View<'_>,
     ) -> Result<()> {
         let [_, heads, length, dim] = ops::four(x);
@@ -301,10 +457,13 @@ impl Backend for Cpu {
         values.par_chunks_mut(dim).enumerate().for_each(|(i, row)| {
             let batch = i / (heads * length) % batches;
             let position = positions[batch * length + i % length] as f32;
-            let (left, right) = row.split_at_mut(dim / 2);
-            for ((a, b), frequency) in left.iter_mut().zip(right).zip(&frequencies) {
+            for (i, frequency) in frequencies.iter().enumerate() {
+                let (a, b) = match interleaved {
+                    true => (2 * i, 2 * i + 1),
+                    false => (i, i + frequencies.len()),
+                };
                 let (sin, cos) = (position * frequency).sin_cos();
-                (*a, *b) = (*a * cos - *b * sin, *b * cos + *a * sin);
+                (row[a], row[b]) = (row[a] * cos - row[b] * sin, row[b] * cos + row[a] * sin);
             }
         });
         store_f32(out, &values)
@@ -312,14 +471,70 @@ impl Backend for Cpu {
 
     fn attention(&self, _: KernelPolicy, inputs: Attention<'_>, out: View<'_>) -> Result<()> {
         let mask = inputs.mask.map(load_f32).transpose()?;
-        let values = ops::attention(
-            &inputs,
-            &load_f32(inputs.query)?,
-            &load_f32(inputs.key)?,
-            &load_f32(inputs.value)?,
-            mask.as_deref(),
-        );
-        store_f32(out, &values)
+        let sink = inputs.sink.map(load_f32).transpose()?;
+        let Some(pages) = inputs.pages else {
+            let values = ops::attention(
+                &inputs,
+                ops::four(inputs.query),
+                [inputs.query, inputs.key, inputs.value].map(load_f32),
+                mask.as_deref(),
+                sink.as_deref(),
+            )?;
+            return store_f32(out, &values);
+        };
+        let table = load_i32(pages.table)?;
+        let columns = pages.table.last();
+        let count = |value: i32| usize::try_from(value).unwrap_or(0);
+        for (i, sequence) in load_i32(pages.sequences)?.chunks(5).enumerate() {
+            let [first, rows, keys] = [0, 1, 2].map(|i| count(sequence[i]));
+            if rows == 0 {
+                continue;
+            }
+            // Collect the keys, and go on as if there were only this sequence.
+            let collect = |cache: View<'_>| -> Result<Vec<f32>> {
+                let [_, heads, _, dim] = ops::four(cache);
+                let mut all = vec![0.0; heads * keys * dim];
+                for (p, start) in (0..keys).step_by(pages.page_length).enumerate() {
+                    let from = count(table[i * columns + p]) * pages.page_length;
+                    let length = pages.page_length.min(keys - start);
+                    let layout = cache.layout.slice(2, from..from + length);
+                    let page = load_f32(View {
+                        layout: &layout,
+                        ..cache
+                    })?;
+                    for (head, page) in page.chunks(length * dim).enumerate() {
+                        all[(head * keys + start) * dim..][..length * dim].copy_from_slice(page);
+                    }
+                }
+                Ok(all)
+            };
+            let part = |view: View<'_>| view.layout.slice(2, first..first + rows);
+            let (query, sink) = (part(inputs.query), inputs.sink.map(part));
+            let query = View {
+                layout: &query,
+                ..inputs.query
+            };
+            let sink = match (&sink, inputs.sink) {
+                (Some(layout), Some(sink)) => Some(load_f32(View { layout, ..sink })?),
+                _ => None,
+            };
+            let values = ops::attention(
+                &inputs,
+                ops::four(query),
+                [load_f32(query), collect(inputs.key), collect(inputs.value)],
+                None,
+                sink.as_deref(),
+            )?;
+            let layout = part(out);
+            store_f32(
+                View {
+                    layout: &layout,
+                    ..out
+                },
+                &values,
+            )?;
+        }
+        Ok(())
     }
 
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
@@ -344,5 +559,18 @@ impl Backend for Cpu {
             .collect();
         store_f32(values, &picked)?;
         store_i32(indices, &best)
+    }
+
+    fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()> {
+        // `f64` holds every `I32` exactly.
+        let values: Vec<f64> = match x.dtype {
+            DType::I32 => load_i32(x)?.into_iter().map(f64::from).collect(),
+            _ => load_f32(x)?.into_iter().map(f64::from).collect(),
+        };
+        let order: Vec<i32> = values
+            .par_chunks(x.last())
+            .flat_map_iter(|row| ops::argsort(row, descending))
+            .collect();
+        store_i32(out, &order)
     }
 }

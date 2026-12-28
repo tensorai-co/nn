@@ -1,21 +1,40 @@
 #include "gpu.h"
 
-// x is [batch, heads, length, dim]. Value i turns together with i + dim / 2.
-#define DEFINE(NAME, T)                                                                  \
-  NN_KERNEL nn_rope_##NAME(const T *x, const int *positions, const float *frequencies,   \
-                           T *out, int64 pairs, int batches, int heads, int length,       \
-                           int half) {                                                   \
-    for (int64 i = first_item(); i < pairs; i += item_step()) {                           \
-      const int at = i % half;                                                           \
-      const int64 row = i / half;                                                         \
-      const int64 batch = row / ((int64)heads * length) % batches;                         \
-      const float angle = positions[batch * length + row % length] * frequencies[at];    \
-      float sin, cos;                                                                    \
-      sincosf(angle, &sin, &cos);                                                        \
-      const int64 left = row * 2 * half + at;                                             \
-      const float a = to_float(x[left]), b = to_float(x[left + half]);                   \
-      out[left] = from_float<T>(a * cos - b * sin);                                      \
-      out[left + half] = from_float<T>(b * cos + a * sin);                               \
-    }                                                                                    \
+// x is [batch, heads, length, dim] with any strides between its rows. The
+// first 2 * `pairs` values of each row turn, and the rest are copied.
+struct RopeShape {
+  int64 strides[3];
+  int positions;  // 1, or as many as batches
+  int heads;
+  int length;
+  int half;
+  int pairs;
+  int interleaved;
+};
+
+#define DEFINE(NAME, T)                                                                     \
+  NN_KERNEL nn_rope_##NAME(const T *x, const int *positions, const float *frequencies,      \
+                           T *out, int64 count, RopeShape s) {                               \
+    for (int64 i = first_item(); i < count; i += item_step()) {                              \
+      const int at = i % s.half;                                                            \
+      const int64 row = i / s.half;                                                          \
+      const int length = row % s.length, head = row / s.length % s.heads;                   \
+      const int64 batch = row / s.length / s.heads;                                          \
+      const bool turns = at < s.pairs, halves = turns && !s.interleaved;                    \
+      const int first = halves ? at : 2 * at, second = halves ? at + s.pairs : first + 1;   \
+      const T *from = x + batch * s.strides[0] + head * s.strides[1] + length * s.strides[2]; \
+      T *to = out + row * 2 * s.half;                                                       \
+      if (!turns) {                                                                         \
+        to[first] = from[first];                                                            \
+        to[second] = from[second];                                                          \
+        continue;                                                                           \
+      }                                                                                     \
+      const int position = positions[batch % s.positions * s.length + length];              \
+      float sin, cos;                                                                       \
+      sincosf(position * frequencies[at], &sin, &cos);                                      \
+      const float a = to_float(from[first]), b = to_float(from[second]);                    \
+      to[first] = from_float<T>(a * cos - b * sin);                                         \
+      to[second] = from_float<T>(b * cos + a * sin);                                        \
+    }                                                                                       \
   }
 NN_FOR_FLOATS(DEFINE)

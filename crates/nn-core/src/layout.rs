@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 /// Where the values of a tensor sit in its memory.
 ///
 /// Strides and the offset count values, not bytes.
@@ -46,6 +48,15 @@ impl Layout {
             expected *= size;
         }
         true
+    }
+
+    /// Part of one dimension.
+    #[must_use]
+    pub fn slice(&self, dim: usize, range: Range<usize>) -> Self {
+        let mut layout = self.clone();
+        layout.offset += range.start * self.strides[dim];
+        layout.shape[dim] = range.len();
+        layout
     }
 
     /// Calls `f` with the position of every value, in order.

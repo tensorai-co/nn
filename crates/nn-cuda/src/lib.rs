@@ -14,8 +14,8 @@ use blas::{Blas, Product};
 use context::{Arg, Block, Context, Memory};
 use driver::Address;
 use nn_core::{
-    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, KernelInfo, KernelPolicy, Layout,
-    Result, View,
+    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, Format, KernelInfo, KernelPolicy,
+    Layout, Norm, Pages, Quantization, Reduce, Result, Unary, View, Weight,
 };
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -25,20 +25,21 @@ const HALVES: &[DType] = &[DType::F16, DType::BF16];
 
 /// The head sizes that `attention_flash.cu` is built for.
 ///
-/// Each one comes with the size of its tiles: how many query rows, and how
-/// many keys at a time.
-const FLASH: &[(usize, usize, usize)] = &[
-    (32, 128, 64),
-    (64, 128, 64),
-    (80, 128, 64),
-    (96, 128, 64),
-    (128, 64, 64),
-    (160, 64, 32),
-    (192, 64, 32),
-    (256, 64, 64),
+/// Each one has the size of the queries and keys, that of the values, and the
+/// size of its tiles: how many query rows, and how many keys at a time.
+const FLASH: &[(usize, usize, usize, usize)] = &[
+    (32, 32, 128, 64),
+    (64, 64, 128, 64),
+    (80, 80, 128, 64),
+    (96, 96, 128, 64),
+    (128, 128, 64, 64),
+    (160, 160, 64, 32),
+    (192, 128, 64, 32),
+    (192, 192, 64, 32),
+    (256, 256, 64, 64),
 ];
 /// The largest head size that `attention.h` can hold.
-const LARGEST_HEAD: usize = 512;
+const LARGEST_HEAD: usize = 1024;
 
 /// For kernels that work with any number of threads.
 const BLOCK: Block = Block::new(256);
@@ -71,21 +72,81 @@ struct Strided {
     b: [i64; MAX_DIMS],
 }
 
-/// `AttentionShape` in `attention.h`
+/// `AttentionMemory` in `attention_shape.h`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttentionMemory {
+    query: Address,
+    key: Address,
+    value: Address,
+    out: Address,
+    mask: Address,
+    sink: Address,
+    pages: Address,
+    sequences: Address,
+}
+
+/// `AttentionShape` in `attention_shape.h`
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AttentionShape {
-    mask_batch: i64,
-    mask_head: i64,
-    key_batch: i64,
-    key_head: i64,
+    mask: [i64; 2],
+    key: [i64; 3],
+    value: [i64; 3],
+    sink: [i64; 3],
+    rows: i64,
     heads: i32,
     key_heads: i32,
     length: i32,
     key_length: i32,
     dim: i32,
+    value_dim: i32,
     causal: i32,
+    window: i32,
     scale: f32,
+    page_length: i32,
+    page_columns: i32,
+    sequence_count: i32,
+}
+
+/// `RopeShape` in `rope.h`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RopeShape {
+    strides: [i64; 3],
+    positions: i32,
+    heads: i32,
+    length: i32,
+    half: i32,
+    pairs: i32,
+    interleaved: i32,
+}
+
+/// `GroupedShape` in `grouped_tensor_core.h`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GroupedShape {
+    count: i32,
+    groups: i32,
+    rows: i32,
+    dim: i32,
+    block_rows: i32,
+}
+
+/// `Codes` in `quantized.h`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Codes {
+    codes: Address,
+    scales: Address,
+    zeros: Address,
+    rows: i32,
+    dim: i32,
+    block_rows: i32,
+    block_columns: i32,
+    scale_type: i32,
+    signed_zeros: i32,
+    multiplier: f32,
 }
 
 macro_rules! args {
@@ -102,6 +163,14 @@ impl Cuda {
         wanted.min(key_length / SHORTEST).max(1)
     }
 
+    /// How many rows of x each block of `grouped_tensor_core.h` takes, out of
+    /// `count`. With 64, few rows would leave most of the GPU without work.
+    fn block_rows(&self, count: usize, rows: usize) -> usize {
+        let columns = rows.div_ceil(128);
+        let busy = |size: &usize| count.div_ceil(*size) * columns >= 4 * self.context.processors;
+        [64, 32, 16, 8].into_iter().find(busy).unwrap_or(4)
+    }
+
     /// Opens a GPU. Opening the same one again returns the first.
     pub fn open(index: usize) -> Result<Arc<Self>> {
         static OPEN: LazyLock<Mutex<HashMap<usize, Arc<Cuda>>>> = LazyLock::new(Default::default);
@@ -111,7 +180,7 @@ impl Cuda {
         }
         let context = Arc::new(Context::open(index)?);
         // Without portable kernels nothing works, so fail now with a reason.
-        if !context.has("linear") {
+        if !context.has("copy") {
             let (major, minor) = context.capability;
             return Err(Error::NoDevice(format!(
                 "cuda:{index} is sm_{major}{minor}, but the kernels were built for {TARGETS}; \
@@ -183,6 +252,159 @@ impl Cuda {
         unsafe { self.context.launch(module, name, [blocks, 1], BLOCK, args) }
     }
 
+    /// Queues a kernel with one block for each row.
+    ///
+    /// # Safety
+    ///
+    /// See [`Context::launch`].
+    unsafe fn each(
+        &self,
+        module: &'static str,
+        name: &str,
+        rows: usize,
+        args: &[Arg],
+    ) -> Result<()> {
+        // SAFETY: up to the caller.
+        unsafe { self.context.launch(module, name, [rows, 1], BLOCK, args) }
+    }
+
+    /// Writes the positions that sort each row to `out`.
+    fn sort(&self, x: View<'_>, descending: bool, out: Address) -> Result<()> {
+        // `PART` in `sort.h`
+        const PART: usize = 2048;
+        let (rows, dim) = rows(x);
+        let count = rows * dim;
+        let parts = rows * dim.div_ceil(PART);
+        let mut from = self.context.allocate(count * 8)?;
+        let mut to = self.context.allocate(count * 8)?;
+        let name = match x.dtype {
+            DType::I32 => "nn_sort_start_i32".into(),
+            dtype => format!("nn_sort_start_{}", suffix(dtype)),
+        };
+        let size = int(dim)?;
+        let args = args![address(x)?, from.address, size, i32::from(descending)];
+        // SAFETY: both blocks have room for 8 bytes for each value, and `out`
+        // has room for 4.
+        unsafe {
+            self.each("sort", &name, parts, args)?;
+            let mut width = PART;
+            while width < dim {
+                let args = args![from.address, to.address, size, int(width)?];
+                self.each("sort", "nn_sort_merge", parts, args)?;
+                std::mem::swap(&mut from, &mut to);
+                width *= 2;
+            }
+            let args = args![from.address, out, count as i64];
+            self.spread("sort", "nn_sort_finish", count, args)
+        }
+    }
+
+    /// Writes the values of `rows` rows of codes.
+    fn dequantize_to(
+        &self,
+        to: Address,
+        dtype: DType,
+        weight: Codes,
+        format: Format,
+        rows: usize,
+    ) -> Result<()> {
+        let parts = rows * (weight.dim as usize).div_ceil(8);
+        let name = format!("nn_dequantize_{}_{}", format_name(format)?, suffix(dtype));
+        let args = args![weight, to, parts as i64];
+        // SAFETY: the arguments match the kernel, and the caller has made room.
+        unsafe { self.spread("quantized_linear", &name, parts, args) }
+    }
+
+    /// `linear`, or with `groups` and the number of matrices `grouped_linear`.
+    fn quantized_linear(
+        &self,
+        policy: KernelPolicy,
+        x: View<'_>,
+        weight: Codes,
+        format: Format,
+        groups: Option<(View<'_>, usize)>,
+        out: View<'_>,
+    ) -> Result<()> {
+        let (count, dim) = rows(x);
+        let rows = out.last();
+        let (from, to) = (address(x)?, address(out)?);
+        let row_bytes = dim * format.bits() / 8;
+        let tensor_core = dim.is_multiple_of(8)
+            && row_bytes.is_multiple_of(16)
+            && from.is_multiple_of(16)
+            && weight.codes.is_multiple_of(16)
+            && HALVES.contains(&x.dtype)
+            && self.context.has("quantized_linear_tensor_core");
+        let matrices = groups.map_or(1, |(_, matrices)| matrices);
+        // With few rows for each matrix, reading the codes takes the most time.
+        // Measured on an L40S, as is the number in `grouped_linear`.
+        let mut kernels = match count <= 3 * matrices {
+            true => ["portable", "cublaslt", "tensor_core"],
+            false => ["cublaslt", "tensor_core", "portable"],
+        }
+        .map(|name| (name, true));
+        for (name, fits) in &mut kernels {
+            *fits = match *name {
+                "cublaslt" => groups.is_none() && self.blas().is_some(),
+                "tensor_core" => tensor_core,
+                _ => true,
+            };
+        }
+        let operation = groups.map_or("linear", |_| "grouped_linear");
+        let kernel = self.choose(operation, x.dtype, policy, &kernels)?;
+        let picks = groups.map_or(Ok(0), |(groups, _)| address(groups))?;
+        let (format_name, dtype) = (format_name(format)?, suffix(x.dtype));
+        if kernel == "portable" {
+            let name = format!("nn_quantized_linear_{format_name}_{dtype}");
+            let args = args![from, weight, picks, to, int(matrices)?];
+            let blocks = [count, rows.div_ceil(8)];
+            // SAFETY: the arguments match the kernel, and `nn` has checked the
+            // shapes.
+            return unsafe {
+                self.context
+                    .launch("quantized_linear", &name, blocks, BLOCK, args)
+            };
+        }
+        if let ("cublaslt", Some(blas)) = (kernel, self.blas()) {
+            let product = Product {
+                count,
+                rows,
+                dim,
+                dtype: x.dtype,
+            };
+            let values = self.context.allocate(rows * dim * x.dtype.size())?;
+            self.dequantize_to(values.address, x.dtype, weight, format, rows)?;
+            // SAFETY: all three have the sizes of `product`.
+            return unsafe { blas.multiply(&self.context, product, from, values.address, to) };
+        }
+        let order = match groups {
+            Some((groups, _)) => {
+                let order = self.context.allocate(count * 4)?;
+                self.sort(groups, false, order.address)?;
+                Some(order)
+            }
+            None => None,
+        };
+        let block_rows = self.block_rows(count, rows);
+        let shape = GroupedShape {
+            count: int(count)?,
+            groups: int(matrices)?,
+            rows: int(rows)?,
+            dim: int(dim)?,
+            block_rows: int(block_rows)?,
+        };
+        let name = format!("nn_quantized_linear_tensor_core_{format_name}_{dtype}");
+        let order = order.as_ref().map_or(0, |order| order.address);
+        let args = args![from, weight, picks, order, to, shape];
+        let block = grouped_block(format.bits(), 16);
+        let blocks = [count.div_ceil(block_rows), rows.div_ceil(128)];
+        // SAFETY: as above.
+        unsafe {
+            self.context
+                .launch("quantized_linear_tensor_core", &name, blocks, block, args)
+        }
+    }
+
     fn add_bias(&self, bias: View<'_>, out: View<'_>) -> Result<()> {
         let mut layout = Layout {
             strides: vec![0; out.shape().len()],
@@ -201,6 +423,17 @@ impl Cuda {
     }
 }
 
+/// The block of `grouped_tensor_core.h`: four stages with a 64 x 32 tile of x
+/// and a 128 x 32 tile of the weight, one spare tile and two lists.
+fn grouped_block(weight_bits: usize, spare_bits: usize) -> Block {
+    let tile = 128 * 32;
+    let bytes = 4 * (64 * 32 * 2 + tile * weight_bits / 8) + tile * spare_bits / 8 + 2 * 64 * 4;
+    Block {
+        threads: 256,
+        shared: bytes as u32,
+    }
+}
+
 /// The address of the first value.
 fn address(view: View<'_>) -> Result<Address> {
     let memory = view.buffer.downcast::<Memory>()?;
@@ -216,15 +449,68 @@ fn suffix(dtype: DType) -> &'static str {
     }
 }
 
-/// The same numbers as in `copy.h`.
-fn dtype_code(dtype: DType) -> i32 {
-    match dtype {
+/// The same numbers as in `types.h`.
+fn dtype_code(dtype: DType) -> Result<i32> {
+    Ok(match dtype {
         DType::F32 => 0,
         DType::F16 => 1,
         DType::BF16 => 2,
         DType::I32 => 3,
-        _ => 4,
-    }
+        DType::Bool => 4,
+        DType::U8 => 5,
+        DType::I8 => 6,
+        DType::I64 => 7,
+        DType::F8E4M3 => 8,
+        _ => return Err(Error::NoKernel(format!("no CUDA kernel for {dtype}"))),
+    })
+}
+
+/// The part of a kernel's name that stands for a format.
+fn format_name(format: Format) -> Result<&'static str> {
+    Ok(match format {
+        Format::F8E4M3 => "f8e4m3",
+        Format::I8 => "i8",
+        Format::U8 => "u8",
+        Format::I4 => "i4",
+        Format::U4 => "u4",
+        Format::F4E2M1 => "f4e2m1",
+        _ => return Err(Error::NoKernel(format!("no CUDA kernel for {format:?}"))),
+    })
+}
+
+/// Describes a quantized weight of matrices with `dim` columns.
+fn codes(values: View<'_>, quantization: Quantization<'_>, dim: usize) -> Result<Codes> {
+    let rows = values.shape()[values.shape().len() - 2];
+    let zeros = quantization.zeros;
+    Ok(Codes {
+        codes: address(values)?,
+        scales: address(quantization.scales)?,
+        zeros: zeros.map_or(Ok(0), address)?,
+        rows: int(rows)?,
+        dim: int(dim)?,
+        block_rows: int(quantization.block[0])?,
+        block_columns: int(quantization.block[1])?,
+        scale_type: dtype_code(quantization.scales.dtype)?,
+        signed_zeros: zeros.is_some_and(|zeros| zeros.dtype == DType::I8).into(),
+        multiplier: quantization.multiplier,
+    })
+}
+
+/// The same numbers as in `elementwise.h`, and the two settings.
+fn unary_code(operation: Unary) -> Result<(i32, f32, f32)> {
+    Ok(match operation {
+        Unary::Silu => (0, 0.0, 0.0),
+        Unary::Sigmoid => (1, 0.0, 0.0),
+        Unary::Relu => (2, 0.0, 0.0),
+        Unary::Tanh => (3, 0.0, 0.0),
+        Unary::Exp => (4, 0.0, 0.0),
+        Unary::Softplus => (5, 0.0, 0.0),
+        Unary::Gelu => (6, 0.0, 0.0),
+        Unary::GeluTanh => (7, 0.0, 0.0),
+        Unary::Clamp { min, max } => (8, min, max),
+        Unary::Affine { scale, offset } => (9, scale, offset),
+        _ => return Err(Error::NoKernel(format!("no CUDA kernel for {operation:?}"))),
+    })
 }
 
 fn int(size: usize) -> Result<i32> {
@@ -290,7 +576,14 @@ impl Backend for Cuda {
         vec![
             KernelInfo::new("linear", "cublaslt", FLOATS, self.blas().is_some()),
             KernelInfo::new("linear", "tensor_core", HALVES, has("linear_tensor_core")),
-            KernelInfo::new("linear", "portable", FLOATS, has("linear")),
+            KernelInfo::new("linear", "portable", FLOATS, has("grouped_linear")),
+            KernelInfo::new(
+                "grouped_linear",
+                "tensor_core",
+                HALVES,
+                has("grouped_linear_tensor_core"),
+            ),
+            KernelInfo::new("grouped_linear", "portable", FLOATS, has("grouped_linear")),
             KernelInfo::new("attention", "flash", HALVES, has("attention_flash")),
             KernelInfo::new("attention", "portable", FLOATS, has("attention")),
         ]
@@ -303,6 +596,11 @@ impl Backend for Cuda {
     fn write(&self, buffer: &Buffer, bytes: &[u8]) -> Result<()> {
         self.context
             .write(buffer.downcast::<Memory>()?.address, bytes)
+    }
+
+    fn zero(&self, buffer: &Buffer, bytes: usize) -> Result<()> {
+        self.context
+            .zero(buffer.downcast::<Memory>()?.address, bytes)
     }
 
     fn read(&self, buffer: &Buffer, offset: usize, bytes: &mut [u8]) -> Result<()> {
@@ -326,15 +624,38 @@ impl Backend for Cuda {
             let name = format!("nn_copy_{}", x.dtype.size());
             return unsafe { self.spread("copy", &name, count, args![from, to, items, shape]) };
         }
-        let (a, b) = (dtype_code(x.dtype), dtype_code(out.dtype));
+        let (a, b) = (dtype_code(x.dtype)?, dtype_code(out.dtype)?);
         let args = args![from, to, items, shape, a, b];
         unsafe { self.spread("copy", "nn_convert", count, args) }
+    }
+
+    fn index_copy(&self, x: View<'_>, dim: usize, indices: View<'_>, out: View<'_>) -> Result<()> {
+        let (mut from, mut to) = (x.layout.clone(), out.layout.clone());
+        let picks = from.shape.remove(dim);
+        let size = to.shape.remove(dim);
+        let steps = [&mut from, &mut to].map(|layout| layout.strides.remove(dim) as i64);
+        let count = x.layout.len();
+        let args = args![
+            address(x)?,
+            address(indices)?,
+            address(out)?,
+            count as i64,
+            strided(&from, &to)?,
+            int(picks)?,
+            steps[0],
+            steps[1],
+            int(size)?,
+        ];
+        let name = format!("nn_index_copy_{}", x.dtype.size());
+        unsafe { self.spread("copy", &name, count, args) }
     }
 
     fn binary(&self, operation: Binary, a: View<'_>, b: View<'_>, out: View<'_>) -> Result<()> {
         let name = match operation {
             Binary::Add => "add",
+            Binary::Sub => "sub",
             Binary::Mul => "mul",
+            Binary::Div => "div",
             Binary::Swiglu => "swiglu",
             _ => return Err(Error::NoKernel(format!("no CUDA kernel for {operation:?}"))),
         };
@@ -345,10 +666,57 @@ impl Backend for Cuda {
         unsafe { self.spread("elementwise", &name, count, args) }
     }
 
-    fn silu(&self, x: View<'_>, out: View<'_>) -> Result<()> {
+    fn unary(&self, operation: Unary, x: View<'_>, out: View<'_>) -> Result<()> {
         let count = x.layout.len();
-        let name = format!("nn_silu_{}", suffix(x.dtype));
-        let args = args![address(x)?, address(out)?, count as i64];
+        let name = format!("nn_unary_{}", suffix(x.dtype));
+        let (code, p, q) = unary_code(operation)?;
+        let args = args![address(x)?, address(out)?, count as i64, code, p, q];
+        unsafe { self.spread("elementwise", &name, count, args) }
+    }
+
+    fn reduce(&self, operation: Reduce, x: View<'_>, dim: usize, out: View<'_>) -> Result<()> {
+        // With more values than this for each result, threads work together.
+        const SMALL: usize = 256;
+        let mut layout = x.layout.clone();
+        let (size, step) = (layout.shape.remove(dim), layout.strides.remove(dim) as i64);
+        let shape = strided(&layout, out.layout)?;
+        let count = out.layout.len();
+        // The same numbers as in `reduce.h`.
+        let code = match operation {
+            Reduce::Sum => 0,
+            Reduce::Mean => 1,
+            Reduce::Max => 2,
+            _ => return Err(Error::NoKernel(format!("no CUDA kernel for {operation:?}"))),
+        };
+        let (from, to, dtype) = (address(x)?, address(out)?, suffix(x.dtype));
+        let length = int(size)?;
+        if size <= SMALL || step != 1 {
+            let args = args![from, to, count as i64, shape, length, step, code];
+            return unsafe {
+                if size <= SMALL {
+                    self.spread("reduce", &format!("nn_reduce_{dtype}"), count, args)
+                } else {
+                    let name = format!("nn_reduce_columns_{dtype}");
+                    self.each("reduce", &name, count.div_ceil(32), args)
+                }
+            };
+        }
+        let args = args![from, to, shape, length, step, code];
+        unsafe { self.each("reduce", &format!("nn_reduce_large_{dtype}"), count, args) }
+    }
+
+    fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f32, out: View<'_>) -> Result<()> {
+        let count = out.layout.len();
+        let name = format!("nn_masked_fill_{}", suffix(x.dtype));
+        let shape = strided(x.layout, mask.layout)?;
+        let args = args![
+            address(x)?,
+            address(mask)?,
+            address(out)?,
+            count as i64,
+            shape,
+            value
+        ];
         unsafe { self.spread("elementwise", &name, count, args) }
     }
 
@@ -356,28 +724,38 @@ impl Backend for Cuda {
         let (rows, dim) = rows(x);
         let name = format!("nn_softmax_{}", suffix(x.dtype));
         let args = args![address(x)?, address(out)?, int(dim)?];
-        unsafe {
-            self.context
-                .launch("normalize", &name, [rows, 1], BLOCK, args)
-        }
+        unsafe { self.each("normalize", &name, rows, args) }
     }
 
-    fn rms_norm(&self, x: View<'_>, weight: View<'_>, eps: f32, out: View<'_>) -> Result<()> {
+    fn normalize(
+        &self,
+        norm: Norm,
+        x: View<'_>,
+        weight: Option<View<'_>>,
+        bias: Option<View<'_>>,
+        eps: f32,
+        out: View<'_>,
+    ) -> Result<()> {
         let (rows, dim) = rows(x);
-        let name = format!("nn_rms_norm_{}_{}", suffix(x.dtype), suffix(weight.dtype));
-        let args = args![address(x)?, address(weight)?, address(out)?, int(dim)?, eps];
-        unsafe {
-            self.context
-                .launch("normalize", &name, [rows, 1], BLOCK, args)
-        }
+        let by = suffix(weight.map_or(x.dtype, |weight| weight.dtype));
+        let name = format!("nn_normalize_{}_{by}", suffix(x.dtype));
+        let args = args![
+            address(x)?,
+            weight.map_or(Ok(0), address)?,
+            bias.map_or(Ok(0), address)?,
+            address(out)?,
+            int(dim)?,
+            eps,
+            i32::from(norm == Norm::Layer),
+        ];
+        unsafe { self.each("normalize", &name, rows, args) }
     }
 
     fn embedding(&self, ids: View<'_>, weight: View<'_>, out: View<'_>) -> Result<()> {
         let (rows, dim) = (int(weight.shape()[0])?, int(weight.shape()[1])?);
         let name = format!("nn_embedding_{}", suffix(weight.dtype));
         let args = args![address(ids)?, address(weight)?, address(out)?, rows, dim];
-        let blocks = [ids.layout.len(), 1];
-        unsafe { self.context.launch("index", &name, blocks, BLOCK, args) }
+        unsafe { self.each("index", &name, ids.layout.len(), args) }
     }
 
     fn gather(&self, x: View<'_>, indices: View<'_>, out: View<'_>) -> Result<()> {
@@ -398,10 +776,16 @@ impl Backend for Cuda {
         &self,
         policy: KernelPolicy,
         x: View<'_>,
-        weight: View<'_>,
+        weight: Weight<'_>,
         bias: Option<View<'_>>,
         out: View<'_>,
     ) -> Result<()> {
+        if let Some(quantization) = weight.quantization {
+            let weight = codes(weight.values, quantization, x.last())?;
+            self.quantized_linear(policy, x, weight, quantization.format, None, out)?;
+            return bias.map_or(Ok(()), |bias| self.add_bias(bias, out));
+        }
+        let weight = weight.values;
         let (count, dim) = rows(x);
         let rows = weight.shape()[0];
         let (from, by, to) = (address(x)?, address(weight)?, address(out)?);
@@ -441,16 +825,84 @@ impl Backend for Cuda {
                 }?;
             }
             _ => {
-                let name = format!("nn_linear_{}", suffix(x.dtype));
-                let bias = bias.map_or(Ok(0), address)?;
-                let args = args![from, by, bias, to, sizes.0, sizes.1, sizes.2];
-                return unsafe {
+                let name = format!("nn_grouped_linear_{}", suffix(x.dtype));
+                let groups: Address = 0;
+                let args = args![from, by, groups, to, 1i32, sizes.1, sizes.2];
+                let blocks = [count, rows.div_ceil(8)];
+                unsafe {
                     self.context
-                        .launch("linear", &name, blocks(16, 16), BLOCK, args)
-                };
+                        .launch("grouped_linear", &name, blocks, BLOCK, args)
+                }?;
             }
         }
         bias.map_or(Ok(()), |bias| self.add_bias(bias, out))
+    }
+
+    fn dequantize(&self, weight: Weight<'_>, out: View<'_>) -> Result<()> {
+        let Some(quantization) = weight.quantization else {
+            return self.copy(weight.values, out);
+        };
+        let (rows, dim) = rows(out);
+        let codes = codes(weight.values, quantization, dim)?;
+        self.dequantize_to(address(out)?, out.dtype, codes, quantization.format, rows)
+    }
+
+    fn grouped_linear(
+        &self,
+        policy: KernelPolicy,
+        x: View<'_>,
+        weight: Weight<'_>,
+        groups: View<'_>,
+        out: View<'_>,
+    ) -> Result<()> {
+        if let Some(quantization) = weight.quantization {
+            let matrices = weight.values.shape()[0];
+            let weight = codes(weight.values, quantization, x.last())?;
+            let groups = Some((groups, matrices));
+            return self.quantized_linear(policy, x, weight, quantization.format, groups, out);
+        }
+        let weight = weight.values;
+        let (count, dim) = rows(x);
+        let (matrices, rows) = (weight.shape()[0], weight.shape()[1]);
+        let (from, by, to) = (address(x)?, address(weight)?, address(out)?);
+        let picks = address(groups)?;
+        let tensor_core = dim.is_multiple_of(8)
+            && from.is_multiple_of(16)
+            && by.is_multiple_of(16)
+            && HALVES.contains(&x.dtype)
+            && self.context.has("grouped_linear_tensor_core");
+        let mut kernels = [("tensor_core", tensor_core), ("portable", true)];
+        // With few rows for each matrix, reading the matrices takes the most
+        // time, and the portable kernel does that well.
+        if count <= 8 * matrices {
+            kernels.reverse();
+        }
+        let kernel = self.choose("grouped_linear", x.dtype, policy, &kernels)?;
+        if kernel == "tensor_core" {
+            let order = self.context.allocate(count * 4)?;
+            self.sort(groups, false, order.address)?;
+            let block_rows = self.block_rows(count, rows);
+            let shape = GroupedShape {
+                count: int(count)?,
+                groups: int(matrices)?,
+                rows: int(rows)?,
+                dim: int(dim)?,
+                block_rows: int(block_rows)?,
+            };
+            let name = format!("nn_grouped_linear_tensor_core_{}", suffix(x.dtype));
+            let args = args![from, by, picks, order.address, to, shape];
+            let block = grouped_block(16, 0);
+            let blocks = [count.div_ceil(block_rows), rows.div_ceil(128)];
+            let module = "grouped_linear_tensor_core";
+            return unsafe { self.context.launch(module, &name, blocks, block, args) };
+        }
+        let name = format!("nn_grouped_linear_{}", suffix(x.dtype));
+        let blocks = [count, rows.div_ceil(8)];
+        let args = args![from, by, picks, to, int(matrices)?, int(rows)?, int(dim)?];
+        unsafe {
+            self.context
+                .launch("grouped_linear", &name, blocks, BLOCK, args)
+        }
     }
 
     fn rope(
@@ -458,115 +910,130 @@ impl Backend for Cuda {
         x: View<'_>,
         positions: View<'_>,
         frequencies: View<'_>,
+        interleaved: bool,
         out: View<'_>,
     ) -> Result<()> {
-        let pairs = x.layout.len() / 2;
+        let count = x.layout.len() / 2;
         let name = format!("nn_rope_{}", suffix(x.dtype));
+        let stride = |i: usize| x.layout.strides[i] as i64;
+        let shape = RopeShape {
+            strides: [stride(0), stride(1), stride(2)],
+            positions: int(positions.shape()[0])?,
+            heads: int(x.shape()[1])?,
+            length: int(x.shape()[2])?,
+            half: int(x.last() / 2)?,
+            pairs: int(frequencies.last())?,
+            interleaved: interleaved.into(),
+        };
         let args = args![
             address(x)?,
             address(positions)?,
             address(frequencies)?,
             address(out)?,
-            pairs as i64,
-            int(positions.shape()[0])?,
-            int(x.shape()[1])?,
-            int(x.shape()[2])?,
-            int(x.last() / 2)?,
+            count as i64,
+            shape,
         ];
-        unsafe { self.spread("rope", &name, pairs, args) }
+        unsafe { self.spread("rope", &name, count, args) }
     }
 
     fn attention(&self, policy: KernelPolicy, inputs: Attention<'_>, out: View<'_>) -> Result<()> {
         let [query, key, value] = [inputs.query, inputs.key, inputs.value];
-        let (shape, dim) = (query.shape(), query.last());
-        let (batch, heads, length) = (shape[0], shape[1], shape[2]);
-        let from = [address(query)?, address(key)?, address(value)?];
-        let tile = FLASH.iter().find(|tile| tile.0 == dim);
-        let flash = tile.is_some()
-            && HALVES.contains(&query.dtype)
-            // The kernel looks for the largest score before it scales them.
-            && inputs.scale >= 1e-6
-            && from.iter().all(|a| a.is_multiple_of(16))
-            && key.layout.strides[..2].iter().all(|s| s.is_multiple_of(8))
-            && self.context.has("attention_flash");
-        let kernels = [("flash", flash), ("portable", dim <= LARGEST_HEAD)];
-        let kernel = self.choose("attention", query.dtype, policy, &kernels)?;
-        let stride = |i: usize| inputs.mask.map_or(0, |mask| mask.layout.strides[i] as i64);
-        let sizes = AttentionShape {
-            mask_batch: stride(0),
-            mask_head: stride(1),
-            key_batch: key.layout.strides[0] as i64,
-            key_head: key.layout.strides[1] as i64,
+        let (dim, value_dim) = (query.last(), value.last());
+        let [batch, heads, length] = [0, 1, 2].map(|i| query.shape()[i]);
+        let (rows, dtype) = (batch * heads * length, suffix(query.dtype));
+        let or_null = |view: Option<View<'_>>| view.map_or(Ok(0), address);
+        let memory = AttentionMemory {
+            query: address(query)?,
+            key: address(key)?,
+            value: address(value)?,
+            out: address(out)?,
+            mask: or_null(inputs.mask)?,
+            sink: or_null(inputs.sink)?,
+            pages: or_null(inputs.pages.map(|pages| pages.table))?,
+            sequences: or_null(inputs.pages.map(|pages| pages.sequences))?,
+        };
+        let stride =
+            |view: Option<View<'_>>, i: usize| view.map_or(0, |view| view.layout.strides[i] as i64);
+        let three = |view| [0, 1, 2].map(|i| stride(view, i));
+        let paged = |size: fn(Pages<'_>) -> usize| int(inputs.pages.map_or(0, size));
+        let shape = AttentionShape {
+            mask: [0, 1].map(|i| stride(inputs.mask, i)),
+            key: three(Some(key)),
+            value: three(Some(value)),
+            sink: three(inputs.sink),
+            rows: rows as i64,
             heads: int(heads)?,
             key_heads: int(key.shape()[1])?,
             length: int(length)?,
             key_length: int(key.shape()[2])?,
             dim: int(dim)?,
+            value_dim: int(value_dim)?,
             causal: inputs.causal.into(),
+            window: int(inputs.window.unwrap_or(0))?,
             scale: inputs.scale,
+            page_length: paged(|pages| pages.page_length)?,
+            page_columns: paged(|pages| pages.table.last())?,
+            sequence_count: paged(|pages| pages.sequences.shape()[0])?,
         };
-        let mask = inputs.mask.map_or(Ok(0), address)?;
-        let type_name = suffix(query.dtype);
-        if let (Some(&(_, tile_rows, tile_keys)), "flash") = (tile, kernel) {
-            let module = "attention_flash";
-            let blocks = batch * heads * length.div_ceil(tile_rows);
-            let key_length = key.shape()[2];
-            let parts = self.parts(blocks, key_length);
-            let part_keys = key_length.div_ceil(parts).next_multiple_of(tile_keys);
-            let block = Block {
-                threads: 128,
-                shared: ((tile_rows + 2 * tile_keys) * dim * 2) as u32,
-            };
-            let name = format!("nn_attention_flash_{type_name}_{dim}");
-            let rows = batch * heads * length;
-            let (sums, stats) = match parts {
-                1 => (None, None),
-                _ => (
-                    Some(self.context.allocate(parts * rows * dim * 4)?),
-                    Some(self.context.allocate(parts * rows * 8)?),
-                ),
-            };
-            let place = |memory: &Option<Memory>| memory.as_ref().map_or(0, |m| m.address);
-            let (sums, stats) = (place(&sums), place(&stats));
-            let args = args![
-                from[0],
-                from[1],
-                from[2],
-                address(out)?,
-                mask,
-                sizes,
-                sums,
-                stats,
-                int(part_keys)?
-            ];
-            unsafe {
-                self.context
-                    .launch(module, &name, [blocks, parts], block, args)
-            }?;
-            if parts > 1 {
-                let name = format!("nn_attention_flash_join_{type_name}");
-                let args = args![
-                    sums,
-                    stats,
-                    address(out)?,
-                    rows as i64,
-                    int(parts)?,
-                    int(dim)?
-                ];
-                unsafe {
-                    self.context
-                        .launch(module, &name, [rows, 1], Block::new(64), args)
-                }?;
-            }
-            return Ok(());
-        }
-        let args = args![from[0], from[1], from[2], address(out)?, mask, sizes];
-        let blocks = [batch * heads * length, 1];
-        let name = format!("nn_attention_{type_name}");
+        let sizes = |tile: &&(usize, usize, _, _)| (tile.0, tile.1) == (dim, value_dim);
+        let tile = FLASH.iter().find(sizes);
+        let steps = |view: View<'_>| view.layout.strides[..3].iter().all(|s| s % 8 == 0);
+        let flash = tile.is_some()
+            && HALVES.contains(&query.dtype)
+            // The kernel looks for the largest score before it scales them.
+            && inputs.scale >= 1e-6
+            && [memory.query, memory.key, memory.value].iter().all(|a| a % 16 == 0)
+            && steps(key)
+            && steps(value)
+            && self.context.has("attention_flash");
+        let portable = dim.max(value_dim) <= LARGEST_HEAD;
+        let kernels = [("flash", flash), ("portable", portable)];
+        let kernel = self.choose("attention", query.dtype, policy, &kernels)?;
+        let paging = inputs.pages.map_or("", |_| "paged_");
+        let Some(&(_, _, tile_rows, tile_keys)) = tile.filter(|_| kernel == "flash") else {
+            let name = format!("nn_attention_{paging}{dtype}");
+            let (blocks, args) = ([rows, 1], args![memory, shape]);
+            let block = Block::new(128);
+            return unsafe { self.context.launch("attention", &name, blocks, block, args) };
+        };
+        let blocks = match inputs.pages {
+            Some(pages) => heads * pages.tiles[usize::from(tile_rows == 128)],
+            None => batch * heads * length.div_ceil(tile_rows),
+        };
+        // The most keys that a block has to look at
+        let keys = inputs.pages.map_or(key.shape()[2], |pages| pages.longest);
+        let keys = inputs.window.map_or(keys, |window| {
+            keys.min(window.saturating_add(tile_rows + tile_keys))
+        });
+        let parts = self.parts(blocks, keys);
+        let part_keys = keys.div_ceil(parts).next_multiple_of(tile_keys);
+        let (sums, stats) = match parts {
+            1 => (None, None),
+            _ => (
+                Some(self.context.allocate(parts * rows * value_dim * 4)?),
+                Some(self.context.allocate(parts * rows * 8)?),
+            ),
+        };
+        let place = |memory: &Option<Memory>| memory.as_ref().map_or(0, |m| m.address);
+        let (sums, stats) = (place(&sums), place(&stats));
+        let name = format!("nn_attention_flash_{paging}{dtype}_{dim}_{value_dim}");
+        let args = args![memory, shape, sums, stats, int(part_keys)?];
+        let block = Block {
+            threads: 128,
+            shared: ((tile_rows * dim + tile_keys * (dim + value_dim)) * 2) as u32,
+        };
+        let module = "attention_flash";
         unsafe {
             self.context
-                .launch("attention", &name, blocks, Block::new(128), args)
+                .launch(module, &name, [blocks, parts], block, args)?;
+            if parts > 1 {
+                let name = format!("nn_attention_flash_join_{dtype}");
+                let args = args![memory, shape, sums, stats, int(parts)?];
+                let block = Block::new(64);
+                self.context.launch(module, &name, [rows, 1], block, args)?;
+            }
         }
+        Ok(())
     }
 
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
@@ -574,7 +1041,7 @@ impl Backend for Cuda {
         let name = format!("nn_top_k_{}", suffix(x.dtype));
         let values: *const () = ptr::null();
         let args = args![address(x)?, values, address(out)?, int(dim)?, 1i32];
-        unsafe { self.context.launch("select", &name, [rows, 1], BLOCK, args) }
+        unsafe { self.each("select", &name, rows, args) }
     }
 
     fn top_k(&self, x: View<'_>, values: View<'_>, indices: View<'_>) -> Result<()> {
@@ -587,7 +1054,11 @@ impl Backend for Cuda {
             int(dim)?,
             int(values.last())?,
         ];
-        unsafe { self.context.launch("select", &name, [rows, 1], BLOCK, args) }
+        unsafe { self.each("select", &name, rows, args) }
+    }
+
+    fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()> {
+        self.sort(x, descending, address(out)?)
     }
 }
 

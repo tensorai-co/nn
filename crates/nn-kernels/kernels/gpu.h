@@ -49,6 +49,36 @@ NN_FN bf16_t from_float<bf16_t>(float x) {
   return {(unsigned short)(isnan(x) ? 0x7fc0 : rounded)};
 }
 
+// Reads 8 neighbors at once, which is faster than one at a time. The address
+// must be a multiple of 16.
+template <typename T>
+NN_FN void read_eight(const T *from, float (&to)[8]) {
+  uint4 words[sizeof(T) / 2];
+  #pragma unroll
+  for (int i = 0; i < sizeof(T) / 2; i++) words[i] = ((const uint4 *)from)[i];
+  #pragma unroll
+  for (int k = 0; k < 8; k++) to[k] = to_float(((const T *)words)[k]);
+}
+
+// 8 values that are written at once.
+template <typename T>
+struct Eight {
+  unsigned words[4] = {};
+  NN_FN void set(int i, T value) {
+    words[i / 2] |= (unsigned)*(const unsigned short *)&value << (i % 2 * 16);
+  }
+  NN_FN void write(T *to) const { *(uint4 *)to = {words[0], words[1], words[2], words[3]}; }
+};
+template <>
+struct Eight<float> {
+  float values[8];
+  NN_FN void set(int i, float value) { values[i] = value; }
+  NN_FN void write(float *to) const {
+    ((float4 *)to)[0] = {values[0], values[1], values[2], values[3]};
+    ((float4 *)to)[1] = {values[4], values[5], values[6], values[7]};
+  }
+};
+
 struct Add {
   NN_FN float operator()(float a, float b) const { return a + b; }
 };

@@ -4,7 +4,7 @@
 //! therefore also starts on a machine without an NVIDIA GPU.
 
 use std::{
-    ffi::{CStr, c_char, c_int, c_uint, c_void},
+    ffi::{CStr, c_char, c_int, c_uchar, c_uint, c_void},
     ptr,
     sync::OnceLock,
 };
@@ -57,6 +57,7 @@ api! {
     memory_free = b"cuMemFree_v2" (Address);
     copy_in = b"cuMemcpyHtoDAsync_v2" (Address, *const c_void, usize, Handle);
     copy_out = b"cuMemcpyDtoHAsync_v2" (*mut c_void, Address, usize, Handle);
+    memory_set = b"cuMemsetD8Async" (Address, c_uchar, usize, Handle);
     copy_inside = b"cuMemcpyDtoDAsync_v2" (Address, Address, usize, Handle);
     module_load = b"cuModuleLoadData" (*mut Handle, *const c_void);
     module_function = b"cuModuleGetFunction" (*mut Handle, Handle, *const c_char);
