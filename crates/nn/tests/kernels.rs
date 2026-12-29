@@ -487,6 +487,31 @@ fn long_rows() {
 }
 
 #[test]
+fn many_of_the_largest() {
+    // Few come from `top_k` itself, and many from sorting. The last one does not fit
+    // into one sort.
+    for (rows, size) in [(1, 300), (3, 20_000), (1, 128_256), (100, 70_000)] {
+        for count in [1, 4, 5, 49, 200, size] {
+            if count > 200 && rows == 100 {
+                continue;
+            }
+            let label = format!("{count} of {rows} x {size}");
+            for dtype in [DType::F32, DType::BF16] {
+                // Two dimensions become one row.
+                let shape = [1, rows, size];
+                let run = |device: &Device| nn::top_k(&random(&shape, dtype, 1, device)?, count);
+                compare("top_k values", dtype, 0.0, &label, |device| {
+                    Ok(run(device)?.0)
+                });
+                compare("top_k positions", dtype, 0.0, &label, |device| {
+                    Ok(run(device)?.1)
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn everything_else() {
     for dtype in FLOATS {
         let limit = tolerance(dtype);

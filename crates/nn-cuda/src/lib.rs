@@ -1204,6 +1204,13 @@ impl Backend for Cuda {
         unsafe { self.context.launch("select", &name, [rows, 1], block, args) }
     }
 
+    fn prefers_sort(&self, rows: usize, size: usize, count: usize) -> bool {
+        // `top_k` reads each row once for every result. A few rows don't fill the GPU,
+        // so it wastes the most time there. Measured on an RTX A6000.
+        let most = if size < 16_384 { 48 } else { 4 + rows / 2 };
+        count > most.min(48)
+    }
+
     fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()> {
         self.sort(x, descending, address(out)?)
     }

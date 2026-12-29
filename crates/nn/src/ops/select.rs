@@ -72,6 +72,9 @@ pub fn argmax(x: &Tensor) -> Result<Tensor> {
     Ok(out)
 }
 
+/// How many values `top_k` sorts at a time
+const SORTED: usize = 1 << 22;
+
 /// The `count` largest values in the last dimension, and their `I32`
 /// positions.
 ///
@@ -86,11 +89,32 @@ pub fn top_k(x: &Tensor, count: usize) -> Result<(Tensor, Tensor)> {
     let shape = with_last(x.shape(), count);
     let values = Tensor::uninitialized(shape.clone(), x.dtype(), x.device())?;
     let indices = Tensor::uninitialized(shape, DType::I32, x.device())?;
-    if !x.is_empty() {
-        x.device()
-            .backend()
-            .top_k(x.view(), values.view(), indices.view())?;
+    if x.is_empty() {
+        return Ok((values, indices));
     }
+    let rows = x.len() / size;
+    if x.device().backend().prefers_sort(rows, size, count) {
+        let x = x.reshape([rows, size])?;
+        let (all_values, all_indices) = (
+            values.reshape([rows, count])?,
+            indices.reshape([rows, count])?,
+        );
+        // Sorting needs 16 bytes for each value, so this takes a few rows at a time.
+        let step = (SORTED / size).max(1);
+        for start in (0..rows).step_by(step) {
+            let part = start..rows.min(start + step);
+            let x = x.slice(0, part.clone())?;
+            let best = argsort(&x, true)?.slice(1, 0..count)?;
+            all_values
+                .slice(0, part.clone())?
+                .fill_from(&gather(&x, &best)?)?;
+            all_indices.slice(0, part)?.fill_from(&best)?;
+        }
+        return Ok((values, indices));
+    }
+    x.device()
+        .backend()
+        .top_k(x.view(), values.view(), indices.view())?;
     Ok((values, indices))
 }
 

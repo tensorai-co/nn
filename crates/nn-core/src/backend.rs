@@ -406,6 +406,13 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// The largest values in the last dimension and their `I32` positions,
     /// largest first. The first one wins a tie.
     fn top_k(&self, x: View<'_>, values: View<'_>, indices: View<'_>) -> Result<()>;
+
+    /// Whether `argsort` finds the `count` largest of `size` values faster than
+    /// `top_k`, for this many rows.
+    fn prefers_sort(&self, rows: usize, size: usize, count: usize) -> bool {
+        let _ = (rows, size, count);
+        false
+    }
     /// The `I32` positions that sort the last dimension. Equal values keep
     /// their order, and NaN comes last. `x` holds floats or `I32`.
     fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()>;
