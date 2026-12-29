@@ -22,7 +22,9 @@ struct GroupedShape {
 template <typename T>
 using TileRow = T[DEPTH];
 
-// `source` brings the tiles of the matrices to shared memory.
+// `source` brings the tiles of the matrices to shared memory. Each step starts one
+// group of copies, STAGES - 1 steps before its rows of x are needed. When a step
+// begins, up to `Source::RUNNING` groups may not have arrived yet.
 template <int ROWS, typename T, typename Source>
 NN_FN void grouped_linear(const T *x, Source source, const int3 *parts, const int *order, T *out,
                           const GroupedShape &s) {
@@ -65,7 +67,7 @@ NN_FN void grouped_linear(const T *x, Source source, const int3 *parts, const in
   float sum[2][WIDTH * 2][4] = {};
   const bool active = row < count && n + column < s.rows;
   for (int step = 0; step < steps; step++) {
-    wait_copies<STAGES - 2>();
+    wait_copies<Source::RUNNING>();
     __syncthreads();
     start(step + STAGES - 1);
     TileRow<T> *right = source.ready(stages, spare, step);

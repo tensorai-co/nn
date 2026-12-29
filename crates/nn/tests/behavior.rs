@@ -243,6 +243,7 @@ fn sequences_in_pages_equal_each_one_alone() {
             pages: pages.into(),
             cached,
             new,
+            state: 0,
         };
         // Pages of 8. The first two sequences share one.
         let sequences = [
@@ -256,7 +257,10 @@ fn sequences_in_pages_equal_each_one_alone() {
         let causal = AttentionOptions::new().causal(true);
         let together = nn::attention(&q, &k, &v, &causal.clone().pages(pages)).unwrap();
         let mut first = 0;
-        for Sequence { pages, cached, new } in sequences {
+        for Sequence {
+            pages, cached, new, ..
+        } in sequences
+        {
             let collect = |cache: &Tensor| {
                 let pages: Vec<Tensor> = pages
                     .iter()
@@ -271,6 +275,76 @@ fn sequences_in_pages_equal_each_one_alone() {
             let get = |x: &Tensor| x.to_vec::<f32>().unwrap();
             close("sequence", &get(&part), &get(&alone), 1e-5);
             first += new;
+        }
+    }
+}
+
+/// Runs both layers that have a state. `slots` has one for each sequence.
+fn with_states(
+    inputs: &[Tensor; 6],
+    states: &[Tensor; 2],
+    sequences: &[(usize, usize, usize)],
+    device: &Device,
+) -> nn::Result<[Tensor; 2]> {
+    let sequences: Vec<_> = sequences
+        .iter()
+        .map(|&(cached, new, state)| Sequence {
+            pages: vec![0, 1],
+            cached,
+            new,
+            state,
+        })
+        .collect();
+    let pages = Pages::new(16, &sequences, device)?;
+    let [x, weight, q, v, decay, rate] = inputs;
+    Ok([
+        nn::causal_conv1d(x, weight, &states[0], &pages)?,
+        nn::gated_delta(q, q, v, decay, rate, &states[1], &pages)?,
+    ])
+}
+
+#[test]
+fn states_can_be_filled_in_any_number_of_steps() {
+    const LENGTH: usize = 20;
+    for device in devices() {
+        let x = random(&[LENGTH, 6], 1, &device);
+        let weight = random(&[4, 6], 2, &device);
+        let q = random(&[LENGTH, 2, 16], 3, &device);
+        let v = random(&[LENGTH, 4, 5], 4, &device);
+        let decay = nn::sigmoid(&random(&[LENGTH, 4], 5, &device)).unwrap();
+        let rate = nn::sigmoid(&random(&[LENGTH, 4], 6, &device)).unwrap();
+        let part = |range: std::ops::Range<usize>| {
+            let part = |x: &Tensor| x.slice(0, range.clone()).unwrap();
+            let [x, q, v, decay, rate] = [&x, &q, &v, &decay, &rate].map(part);
+            [x, weight.clone(), q, v, decay, rate]
+        };
+        // Whatever was there before must not matter.
+        let states = || {
+            [
+                random(&[3, 3, 6], 7, &device),
+                random(&[3, 4, 16, 5], 8, &device),
+            ]
+        };
+        let all = with_states(&part(0..LENGTH), &states(), &[(0, LENGTH, 1)], &device).unwrap();
+        for steps in [vec![1; LENGTH], vec![2, 1, 3, 10, 4], vec![19, 1]] {
+            let (states, mut cached) = (states(), 0);
+            for new in steps {
+                let range = cached..cached + new;
+                let found =
+                    with_states(&part(range.clone()), &states, &[(cached, new, 2)], &device);
+                for (found, all) in found.unwrap().iter().zip(&all) {
+                    let expected = all.slice(0, range.clone()).unwrap().to_vec::<f32>();
+                    let found = found.to_vec::<f32>().unwrap();
+                    close("one step", &found, &expected.unwrap(), 1e-5);
+                }
+                cached += new;
+            }
+        }
+        // Two sequences cannot have one slot, and there are only three.
+        for slots in [[1, 1], [1, 3]] {
+            let sequences = slots.map(|slot| (0, LENGTH / 2, slot));
+            let result = with_states(&part(0..LENGTH), &states(), &sequences, &device);
+            assert!(matches!(result, Err(nn::Error::Shape(_))));
         }
     }
 }

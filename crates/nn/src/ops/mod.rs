@@ -5,6 +5,7 @@ mod attention;
 mod linear;
 mod math;
 mod norm;
+mod recurrent;
 mod select;
 
 pub use attention::{AttentionOptions, attention, rope, rope_frequencies, rope_interleaved};
@@ -14,6 +15,7 @@ pub use math::{
     silu, softplus, sub, sum, swiglu, tanh,
 };
 pub use norm::{layer_norm, rms_norm, softmax};
+pub use recurrent::{causal_conv1d, gated_delta};
 pub use select::{argmax, argsort, cat, embedding, gather, top_k};
 
 use nn_core::{DType, Error, Result};

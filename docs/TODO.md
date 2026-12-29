@@ -6,6 +6,21 @@ The goal is to have the operations ready before work on model code (`llm`)
 starts. The numbers come from counting what published models use, in December
 2026. [How this was counted](#how-this-was-counted) explains them.
 
+## Start here
+
+Where work stopped on 2026-12-28:
+
+1. **Time `gated_delta` against PyTorch** for the table in the README. The usual fast
+   version there is `chunk_gated_delta_rule` from `flash-linear-attention`. On an RTX A6000,
+   `nn` takes 0.005 ms for 1 token, 0.40 ms for 64 sequences of 1 token, 4.3 ms for 1 of
+   4,096 and 2.9 ms for 8 of 512, with 32 heads and tables of 128 x 128.
+2. **Time `grouped_linear` with FP8 weights again.** It now waits for its weights one step
+   longer. Before, it could use 8-bit weights that had not arrived yet when the GPU was
+   busy. `quantized_weights_on_a_busy_gpu` checks this.
+3. **Sparse attention** for Qwen4, the first item of stage 2.
+4. The two newest items under [speed](#speed): `linear` with FP8 and few rows, and
+   `gated_delta` for one long sequence.
+
 ## What belongs in nn
 
 An operation is added when all three are true:
@@ -25,6 +40,7 @@ then multiply groups of rows by different weights. Only that part belongs here.
 
 - **Layers:** `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`,
   `attention`
+- **Layers with a state of fixed size:** `gated_delta`, `causal_conv1d`
 - **Positions:** `rope`, `rope_interleaved`
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
   `sum`, `mean`, `max`, `softmax`
@@ -70,9 +86,9 @@ order, so its results are already in the right places.
       13 new families, among them DeepSeek, GLM, Qwen and Mistral. The general
       form is an extra input to `attention`: the positions to look at. How a
       model chooses them stays out.
-- [ ] **Gated delta attention**, which keeps a fixed-size state instead of a
+- [x] **Gated delta attention**, which keeps a fixed-size state instead of a
       growing cache. 10 new families, among them Qwen3.5, Qwen4 and Kimi Linear.
-- [ ] **`causal_conv1d`**, a short convolution over the last few positions. 16 new
+- [x] **`causal_conv1d`**, a short convolution over the last few positions. 16 new
       families, including all of those with gated delta attention.
 - [ ] **Several GPUs:** `all_reduce`, `all_gather`, and direct copies from one GPU
       to another. Today a copy goes through main memory.
@@ -96,6 +112,13 @@ order, so its results are already in the right places.
       changes the results a little.
 - [ ] `linear` with quantized weights needs memory for the unpacked weight while
       it runs, if cuBLASLt is used. `tensor_core` does not, but is slower.
+- [ ] `linear` with FP8 weights and up to about 128 rows, as when a server writes text.
+      Unpacking takes most of the time then: 0.13 ms for 4096 x 4096 on an RTX A6000,
+      where reading the codes would take 0.02. `tensor_core` has too few blocks to keep
+      the GPU busy with so few rows.
+- [ ] `gated_delta` for one long sequence. Each token waits for the one before it, so
+      4096 tokens take 4.3 ms on an RTX A6000. Working on blocks of tokens would turn
+      most of it into matrix products.
 - [ ] `grouped_linear` with `BF16` weights and many rows is about 10% slower than
       sorting and `bmm` in PyTorch. Few rows are faster.
 - [ ] `gelu` on large tensors takes twice as long as in PyTorch.
@@ -113,7 +136,8 @@ order, so its results are already in the right places.
 ## Cards and platforms
 
 - [x] NVIDIA L40S (Ada), Linux x86-64
-- [ ] Ampere: A40, A100
+- [x] NVIDIA RTX A6000 (Ampere)
+- [ ] Ampere: A100
 - [ ] Hopper: H100, with FlashAttention-3 as the model for a faster `attention`
 - [ ] Blackwell: RTX PRO 4000, B200, B300
 - [ ] AMD cards through HIP

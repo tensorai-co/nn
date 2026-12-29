@@ -197,6 +197,38 @@ pub fn attention(
     Ok(out)
 }
 
+/// One position of one head. `state` has a row for each value in a key.
+pub fn gated_delta(
+    [query, key]: [&[f32]; 2],
+    value: &[f32],
+    [decay, rate]: [f32; 2],
+    state: &mut [f32],
+    out: &mut [f32],
+) {
+    // Both have a length of 1.
+    let unit = |x: &[f32]| -> Vec<f32> {
+        let scale = (dot(x, x) + 1e-6).sqrt().recip();
+        x.iter().map(|v| v * scale).collect()
+    };
+    let (query, key) = (unit(query), unit(key));
+    state.iter_mut().for_each(|v| *v *= decay);
+    // What the state has for this key, and how far that is from the value
+    let mut change = vec![0.0; value.len()];
+    for (row, k) in state.chunks(value.len()).zip(&key) {
+        change.iter_mut().zip(row).for_each(|(c, s)| *c += k * s);
+    }
+    for (change, value) in change.iter_mut().zip(value) {
+        *change = (value - *change) * rate;
+    }
+    let scale = (query.len() as f32).sqrt().recip();
+    for ((row, k), q) in state.chunks_mut(value.len()).zip(&key).zip(&query) {
+        for ((s, c), out) in row.iter_mut().zip(&change).zip(out.iter_mut()) {
+            *s += k * c;
+            *out += q * scale * *s;
+        }
+    }
+}
+
 /// Positions of the largest values, largest first. NaN comes last.
 pub fn largest(row: &[f32], count: usize) -> Vec<i32> {
     let before = |a: f32, b: f32| a > b || (b.is_nan() && !a.is_nan());

@@ -220,6 +220,35 @@ fn quantized_weights() {
     }
 }
 
+/// Kernels that start to read ahead must also wait for it when the memory is busy.
+/// Small inputs always arrive in time.
+#[test]
+fn quantized_weights_on_a_busy_gpu() {
+    use Format::*;
+    let Some(gpu) = gpu() else { return };
+    let (count, groups, rows, dim) = (4096, 64, 1024, 2048);
+    for (format, block) in [(F8E4M3, [128, 128]), (I8, [1, 1 << 20]), (I4, [1, 128])] {
+        let shape = [groups, rows, dim];
+        let weight = quantized(format, &shape, block, DType::F32, &gpu).unwrap();
+        let run = |policy| -> Result<Vec<f32>> {
+            let device = gpu.with_kernels(policy);
+            let picks: Vec<i32> = (0..count).map(|i| (i * 7 % groups) as i32).collect();
+            let picks = Tensor::from_slice(&picks, [count], &device)?;
+            let x = random(&[count, dim], DType::BF16, 1, &device)?;
+            let y = nn::grouped_linear(&x, &weight, &picks)?;
+            y.cast(DType::F32)?.to_vec()
+        };
+        let expected = run(KernelPolicy::Portable).unwrap();
+        let largest = expected.iter().fold(0.0f32, |most, x| most.max(x.abs()));
+        for _ in 0..3 {
+            let got = run(KernelPolicy::Named("tensor_core")).unwrap();
+            let errors = got.iter().zip(&expected).map(|(a, b)| (a - b).abs());
+            let error = errors.fold(0.0, f32::max) / largest;
+            assert!(error < 0.01, "{format:?}: {error}");
+        }
+    }
+}
+
 #[test]
 fn casts() {
     use DType::*;
@@ -436,6 +465,7 @@ fn attention_with_pages() {
                 pages: free.split_off(free.len() - count(cached + new)),
                 cached,
                 new,
+                state: 0,
             })
             .collect();
         for dtype in FLOATS {
@@ -466,6 +496,96 @@ fn attention_with_pages() {
         }
     }
     check_all_ran("attention", &ran);
+}
+
+/// Sequences with these many cached and new positions, and states in a mixed order.
+/// There is room for 3 more states.
+fn with_states(lengths: &[(usize, usize)], device: &Device) -> Result<Pages> {
+    let slots = lengths.len() + 3;
+    let sequences: Vec<Sequence> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &(cached, new))| Sequence {
+            pages: vec![0],
+            cached,
+            new,
+            state: slots - 1 - i,
+        })
+        .collect();
+    Pages::new(1000, &sequences, device)
+}
+
+/// The result, and what is in the state after it, as one row.
+fn both(result: &Tensor, state: &Tensor) -> Result<Tensor> {
+    let row = |x: &Tensor| x.reshape([x.len()])?.cast(DType::F32);
+    nn::cat(&[&row(result)?, &row(state)?], 0)
+}
+
+const LENGTHS: [(usize, usize); 8] = [
+    (0, 1),
+    (7, 1),
+    (0, 0),
+    (0, 70),
+    (3, 2),
+    (100, 0),
+    (1, 33),
+    (0, 2),
+];
+
+#[test]
+fn causal_conv1d() {
+    let count = LENGTHS.iter().map(|(_, new)| new).sum();
+    for dtype in FLOATS {
+        for (size, channels) in [(4, 128), (4, 100), (1, 16), (2, 3), (7, 5000)] {
+            let label = format!("{size} positions, {channels} channels");
+            compare("causal_conv1d", dtype, tolerance(dtype), &label, |device| {
+                let x = random(&[count, channels + 24], dtype, 1, device)?;
+                let x = x.slice(1, 0..channels)?;
+                let weight = random(&[size, channels], dtype, 2, device)?;
+                let slots = LENGTHS.len() + 3;
+                let state = random(&[slots, size - 1, channels], dtype, 3, device)?;
+                let pages = with_states(&LENGTHS, device)?;
+                both(&nn::causal_conv1d(&x, &weight, &state, &pages)?, &state)
+            });
+        }
+    }
+}
+
+#[test]
+fn gated_delta() {
+    let count = LENGTHS.iter().map(|(_, new)| new).sum();
+    let mut ran = Vec::new();
+    for dtype in FLOATS {
+        for [heads, key_heads, dim, value_dim] in [
+            [8, 8, 128, 128],
+            [6, 2, 128, 40],
+            [4, 2, 32, 32],
+            [2, 1, 96, 65],
+            [2, 1, 24, 100],
+            [1, 1, 200, 7],
+        ] {
+            let label = format!("{heads} heads, {key_heads} for keys, {dim} to {value_dim}");
+            let limit = tolerance(dtype);
+            ran.extend(compare("gated_delta", dtype, limit, &label, |device| {
+                // Queries, keys and values are often parts of one tensor.
+                let wide = random(&[count, key_heads, 2 * dim], dtype, 1, device)?;
+                let q = wide.slice(2, 0..dim)?;
+                let k = wide.slice(2, dim..2 * dim)?;
+                let v = random(&[count, heads, value_dim], dtype, 2, device)?;
+                let share = |seed| {
+                    let x = random(&[count, heads], DType::F32, seed, device)?;
+                    nn::sigmoid(&nn::affine(&x, 1.0, 1.0)?)
+                };
+                let slots = LENGTHS.len() + 3;
+                let state = [slots, heads, dim, value_dim];
+                let state = random(&state, DType::F32, 5, device)?;
+                let pages = with_states(&LENGTHS, device)?;
+                let y = nn::gated_delta(&q, &k, &v, &share(3)?, &share(4)?, &state, &pages)?;
+                both(&y, &state)
+            }));
+        }
+    }
+    check_all_ran("gated_delta", &ran);
 }
 
 #[test]

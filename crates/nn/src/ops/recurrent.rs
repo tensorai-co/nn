@@ -1,0 +1,165 @@
+use nn_core::{DType, GatedDelta, Result};
+
+use super::{check_dtype, check_float, like, shape_error};
+use crate::{Pages, Tensor};
+
+/// `x`, or a copy where only the values of each row are packed.
+fn packed_rows(x: &Tensor) -> Result<Tensor> {
+    match x.strides().last() {
+        Some(1) => Ok(x.clone()),
+        _ => x.contiguous(),
+    }
+}
+
+/// A state is changed in place, so a copy would not do.
+fn check_packed(name: &str, state: &Tensor) -> Result<()> {
+    if state.view().layout.is_contiguous() {
+        return Ok(());
+    }
+    shape_error(format!("the state of `{name}` has to be packed"))
+}
+
+/// Mixes each position with the few before it, for each channel on its own.
+///
+/// `x` is `[length, channels]` and has the new positions of all sequences, as
+/// described by `pages`. `weight` is `[size, channels]`: one row for each of the
+/// last `size` positions, the oldest first. Before the start of a sequence, all
+/// values are 0.
+///
+/// `state` is `[slots, size - 1, channels]`. It keeps the last positions of each
+/// sequence for the next call.
+#[doc(alias = "depthwise")]
+pub fn causal_conv1d(x: &Tensor, weight: &Tensor, state: &Tensor, pages: &Pages) -> Result<Tensor> {
+    const NAME: &str = "causal_conv1d";
+    check_float(NAME, x)?;
+    for other in [weight, state] {
+        check_dtype(NAME, other, x.dtype())?;
+        x.check_device(other)?;
+    }
+    x.check_device(pages.positions())?;
+    let (&[length, channels], &[size, columns]) = (x.shape(), weight.shape()) else {
+        return shape_error(format!(
+            "x is {:?} and weight is {:?}, expected [length, channels] and [size, channels]",
+            x.shape(),
+            weight.shape()
+        ));
+    };
+    let slots = match state.shape() {
+        &[slots, kept, wide] if kept + 1 == size && [columns, wide] == [channels; 2] => slots,
+        shape => {
+            return shape_error(format!(
+                "x is {:?}, weight is {:?} and state is {shape:?}",
+                x.shape(),
+                weight.shape()
+            ));
+        }
+    };
+    pages.check_states(length, slots)?;
+    check_packed(NAME, state)?;
+    let (x, weight) = (packed_rows(x)?, weight.contiguous()?);
+    let out = like(&x)?;
+    if !out.is_empty() {
+        x.device().backend().causal_conv1d(
+            x.view(),
+            weight.view(),
+            state.view(),
+            pages.view(),
+            out.view(),
+        )?;
+    }
+    Ok(out)
+}
+
+/// Linear attention with the gated delta rule, which needs a state of a fixed size
+/// instead of a growing cache.
+///
+/// Each head has a table that says which value belongs to a key. For each position,
+/// in order:
+///
+/// 1. The table fades: it is multiplied by `decay`.
+/// 2. What it has for `key` moves towards `value`. With a `rate` of 1 it becomes
+///    exactly this value, and with 0 nothing changes.
+/// 3. The result is what the table has for `query`, divided by `sqrt(key_dim)`.
+///
+/// Queries and keys are scaled to a length of 1 first.
+///
+/// `query` and `key` are `[length, key_heads, key_dim]`, and `value` is
+/// `[length, heads, value_dim]`. If there are fewer key heads, each one serves
+/// several heads. `decay` and `rate` are `F32` and `[length, heads]`. The result has
+/// the shape of `value`. The rows are the new positions of all sequences, as
+/// described by `pages`.
+///
+/// `state` has the tables and is changed. It is `F32` and
+/// `[slots, heads, key_dim, value_dim]`.
+#[doc(alias = "linear_attention")]
+#[doc(alias = "gated_delta_net")]
+pub fn gated_delta(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    decay: &Tensor,
+    rate: &Tensor,
+    state: &Tensor,
+    pages: &Pages,
+) -> Result<Tensor> {
+    const NAME: &str = "gated_delta";
+    check_float(NAME, query)?;
+    for (other, dtype) in [
+        (key, query.dtype()),
+        (value, query.dtype()),
+        (decay, DType::F32),
+        (rate, DType::F32),
+        (state, DType::F32),
+    ] {
+        check_dtype(NAME, other, dtype)?;
+        query.check_device(other)?;
+    }
+    query.check_device(pages.positions())?;
+    let slots = match (key.shape(), value.shape(), state.shape()) {
+        (&[length, key_heads, dim], &[rows, heads, value_dim], &[slots, ref table @ ..])
+            if query.shape() == key.shape()
+                && rows == length
+                && key_heads > 0
+                && heads % key_heads == 0
+                && dim > 0
+                && decay.shape() == [length, heads]
+                && rate.shape() == [length, heads]
+                && table == [heads, dim, value_dim] =>
+        {
+            slots
+        }
+        _ => {
+            return shape_error(format!(
+                "query is {:?}, key is {:?}, value is {:?}, decay is {:?}, rate is {:?} and \
+                 state is {:?}",
+                query.shape(),
+                key.shape(),
+                value.shape(),
+                decay.shape(),
+                rate.shape(),
+                state.shape()
+            ));
+        }
+    };
+    pages.check_states(value.shape()[0], slots)?;
+    check_packed(NAME, state)?;
+    let (query, key, value) = (packed_rows(query)?, packed_rows(key)?, packed_rows(value)?);
+    let (decay, rate) = (decay.contiguous()?, rate.contiguous()?);
+    let out = like(&value)?;
+    if !out.is_empty() {
+        let inputs = GatedDelta {
+            query: query.view(),
+            key: key.view(),
+            value: value.view(),
+            decay: decay.view(),
+            rate: rate.view(),
+            state: state.view(),
+            pages: pages.view(),
+        };
+        let device = query.device();
+        device
+            .backend()
+            .gated_delta(device.policy(), inputs, out.view())?;
+    }
+    Ok(out)
+}

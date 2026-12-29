@@ -12,9 +12,13 @@ pub struct Sequence {
     pub cached: usize,
     /// How many new positions this step adds
     pub new: usize,
+    /// The slot of its state, for layers that remember something of a fixed size,
+    /// such as [`gated_delta`](crate::gated_delta). Each sequence needs its own. A
+    /// sequence without cached positions starts with an empty state.
+    pub state: usize,
 }
 
-/// Where the keys and values of several sequences are in one shared cache.
+/// Where the keys, values and states of several sequences are in one shared cache.
 ///
 /// This is how a server runs many requests at once: each one has its own
 /// length, and some may still be reading their prompt while others write.
@@ -35,8 +39,8 @@ pub struct Sequence {
 /// );
 /// // One prompt of 20 tokens, and one sequence that adds its 6th.
 /// let sequences = [
-///     Sequence { pages: vec![0, 3], cached: 0, new: 20 },
-///     Sequence { pages: vec![5], cached: 5, new: 1 },
+///     Sequence { pages: vec![0, 3], cached: 0, new: 20, state: 0 },
+///     Sequence { pages: vec![5], cached: 5, new: 1, state: 1 },
 /// ];
 /// let pages = Pages::new(16, &sequences, &device)?;
 ///
@@ -65,6 +69,9 @@ pub struct Pages {
     longest: usize,
     /// Positions that the cache must have
     needed: usize,
+    /// Slots for states that the cache must have, or none if two sequences have the
+    /// same one
+    states: Option<usize>,
 }
 
 impl Pages {
@@ -77,7 +84,10 @@ impl Pages {
         let (mut table, mut rows) = (Vec::new(), Vec::new());
         let (mut positions, mut slots) = (Vec::new(), Vec::new());
         let (mut tiles, mut longest, mut needed) = ([0, 0], 0, 0);
-        for (i, Sequence { pages, cached, new }) in sequences.iter().enumerate() {
+        for (i, sequence) in sequences.iter().enumerate() {
+            let Sequence {
+                pages, cached, new, ..
+            } = sequence;
             let length = cached + new;
             if length > pages.len() * page_length {
                 return Err(Error::Shape(format!(
@@ -85,7 +95,14 @@ impl Pages {
                     pages.len()
                 )));
             }
-            rows.extend([positions.len(), *new, length, tiles[0], tiles[1]]);
+            rows.extend([
+                positions.len(),
+                *new,
+                length,
+                tiles[0],
+                tiles[1],
+                sequence.state,
+            ]);
             tiles[0] += new.div_ceil(64);
             tiles[1] += new.div_ceil(128);
             longest = longest.max(length);
@@ -99,7 +116,11 @@ impl Pages {
             table.extend(pages.iter().copied());
             table.resize((i + 1) * columns, 0);
         }
-        if i32::try_from(needed.max(positions.len())).is_err() {
+        let mut states: Vec<_> = sequences.iter().map(|s| s.state).collect();
+        states.sort_unstable();
+        let most = states.last().map_or(0, |state| state + 1);
+        let is_unique = states.windows(2).all(|pair| pair[0] != pair[1]);
+        if i32::try_from(needed.max(positions.len()).max(most)).is_err() {
             return Err(Error::Shape("the cache is too large".into()));
         }
         // One tensor, so that there is only one copy to the device. All values
@@ -117,12 +138,13 @@ impl Pages {
         Ok(Self {
             page_length,
             table: next(&[sequences.len(), columns])?,
-            sequences: next(&[sequences.len(), 5])?,
+            sequences: next(&[sequences.len(), 6])?,
             positions: next(&[parts[2].len()])?,
             slots: next(&[parts[3].len()])?,
             tiles,
             longest,
             needed,
+            states: is_unique.then_some(most),
         })
     }
 
@@ -147,6 +169,22 @@ impl Pages {
              {length} queries and a cache of {cache}",
             self.positions.len(),
             self.needed
+        )))
+    }
+
+    /// For layers with a state: `length` rows, and `slots` places for states.
+    pub(crate) fn check_states(&self, length: usize, slots: usize) -> Result<()> {
+        let Some(needed) = self.states else {
+            let message = "two sequences have the same `state`, but each needs its own";
+            return Err(Error::Shape(message.into()));
+        };
+        if length == self.positions.len() && slots >= needed {
+            return Ok(());
+        }
+        Err(Error::Shape(format!(
+            "the pages have {} new positions and need {needed} states; got {length} rows and \
+             {slots} states",
+            self.positions.len()
         )))
     }
 

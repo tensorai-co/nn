@@ -44,12 +44,12 @@ struct Rows {
       int low = 0, high = s.sequence_count - 1;  // the last sequence that starts in time
       while (low < high) {
         const int middle = (low + high + 1) / 2;
-        if (m.sequences[middle * 5 + column] <= tile)
+        if (m.sequences[middle * 6 + column] <= tile)
           low = middle;
         else
           high = middle - 1;
       }
-      const int *sequence = m.sequences + low * 5;
+      const int *sequence = m.sequences + low * 6;
       first = (tile - sequence[column]) * size;
       length = sequence[1];
       key_length = sequence[2];

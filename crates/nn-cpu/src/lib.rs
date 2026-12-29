@@ -8,8 +8,8 @@ use std::sync::{PoisonError, RwLock};
 
 use half::{bf16, f16};
 use nn_core::{
-    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, KernelInfo, KernelPolicy, Layout,
-    Norm, Reading, Reduce, Result, Unary, View, Weight,
+    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, GatedDelta, KernelInfo,
+    KernelPolicy, Layout, Norm, Pages, Reading, Reduce, Result, Unary, View, Weight,
 };
 use rayon::prelude::*;
 
@@ -202,6 +202,29 @@ fn with_rows<R>(weight: Weight<'_>, f: impl FnOnce(&ops::Row<'_>) -> R) -> Resul
     })
 }
 
+/// The new rows of a sequence, and where its state is.
+struct Rows {
+    first: usize,
+    count: usize,
+    slot: usize,
+    is_new: bool,
+}
+
+/// The sequences that have new rows.
+fn sequences(pages: Pages<'_>) -> Result<Vec<Rows>> {
+    let table = load_i32(pages.sequences)?;
+    let rows = table.chunks(6).map(|row| {
+        let at = |i: usize| usize::try_from(row[i]).unwrap_or(0);
+        Rows {
+            first: at(0),
+            count: at(1),
+            slot: at(5),
+            is_new: at(1) == at(2),
+        }
+    });
+    Ok(rows.filter(|rows| rows.count > 0).collect())
+}
+
 impl Backend for Cpu {
     fn kind(&self) -> DeviceKind {
         DeviceKind::Cpu
@@ -220,7 +243,7 @@ impl Backend for Cpu {
     }
 
     fn kernels(&self) -> Vec<KernelInfo> {
-        ["linear", "grouped_linear", "attention"]
+        ["linear", "grouped_linear", "attention", "gated_delta"]
             .map(|operation| {
                 KernelInfo::new(
                     operation,
@@ -508,7 +531,7 @@ impl Backend for Cpu {
         let table = load_i32(pages.table)?;
         let columns = pages.table.last();
         let count = |value: i32| usize::try_from(value).unwrap_or(0);
-        for (i, sequence) in load_i32(pages.sequences)?.chunks(5).enumerate() {
+        for (i, sequence) in load_i32(pages.sequences)?.chunks(6).enumerate() {
             let [first, rows, keys] = [0, 1, 2].map(|i| count(sequence[i]));
             if rows == 0 {
                 continue;
@@ -558,6 +581,74 @@ impl Backend for Cpu {
             )?;
         }
         Ok(())
+    }
+
+    fn causal_conv1d(
+        &self,
+        x: View<'_>,
+        weight: View<'_>,
+        state: View<'_>,
+        pages: Pages<'_>,
+        out: View<'_>,
+    ) -> Result<()> {
+        let (size, channels) = (weight.shape()[0], weight.last());
+        let (x, weight, mut states) = (load_f32(x)?, load_f32(weight)?, load_f32(state)?);
+        let kept = (size - 1) * channels;
+        let mut values = vec![0.0; x.len()];
+        for rows in sequences(pages)? {
+            // The rows that were kept, and the new ones after them
+            let mut all = vec![0.0; kept];
+            let state = &mut states[rows.slot * kept..][..kept];
+            if !rows.is_new {
+                all.copy_from_slice(state);
+            }
+            let range = rows.first * channels..(rows.first + rows.count) * channels;
+            all.extend_from_slice(&x[range.clone()]);
+            for (i, value) in values[range].iter_mut().enumerate() {
+                let products = (0..size).map(|k| {
+                    let at = k * channels + i % channels;
+                    all[i / channels * channels + at] * weight[at]
+                });
+                *value = products.sum();
+            }
+            state.copy_from_slice(&all[all.len() - kept..]);
+        }
+        store_f32(state, &states)?;
+        store_f32(out, &values)
+    }
+
+    fn gated_delta(&self, _: KernelPolicy, inputs: GatedDelta<'_>, out: View<'_>) -> Result<()> {
+        let views = [inputs.query, inputs.key, inputs.value];
+        let views = [views[0], views[1], views[2], inputs.decay, inputs.rate];
+        let loaded = views.map(load_f32);
+        let [query, key, value, decay, rate] = loaded;
+        let (query, key, value) = (query?, key?, value?);
+        let (decay, rate, mut states) = (decay?, rate?, load_f32(inputs.state)?);
+        let (key_heads, key_dim) = (inputs.key.shape()[1], inputs.key.last());
+        let (heads, value_dim) = (inputs.value.shape()[1], inputs.value.last());
+        let mut values = vec![0.0; value.len()];
+        for rows in sequences(inputs.pages)? {
+            for head in 0..heads {
+                let state = (rows.slot * heads + head) * key_dim * value_dim;
+                let state = &mut states[state..][..key_dim * value_dim];
+                if rows.is_new {
+                    state.fill(0.0);
+                }
+                for row in rows.first..rows.first + rows.count {
+                    let at = row * heads + head;
+                    let from = (row * key_heads + head * key_heads / heads) * key_dim;
+                    ops::gated_delta(
+                        [&query[from..][..key_dim], &key[from..][..key_dim]],
+                        &value[at * value_dim..][..value_dim],
+                        [decay[at], rate[at]],
+                        state,
+                        &mut values[at * value_dim..][..value_dim],
+                    );
+                }
+            }
+        }
+        store_f32(inputs.state, &states)?;
+        store_f32(out, &values)
     }
 
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {

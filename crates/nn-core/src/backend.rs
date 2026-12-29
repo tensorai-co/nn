@@ -255,9 +255,10 @@ pub struct Pages<'a> {
     /// `I32`, `[sequences, most pages]`: the pages of each sequence in order.
     /// Page `p` holds the keys from `p * page_length` on.
     pub table: View<'a>,
-    /// `I32`, `[sequences, 5]`: the first query row of each sequence, how many
-    /// query rows it has, how many keys it has, and its first tile if the rows
-    /// of each sequence are split into tiles of 64 and of 128
+    /// `I32`, `[sequences, 6]`: the first query row of each sequence, how many
+    /// query rows it has, how many keys it has, its first tile if the rows of
+    /// each sequence are split into tiles of 64 and of 128, and the slot of its
+    /// state
     pub sequences: View<'a>,
     /// How many tiles of 64 and of 128 rows there are
     pub tiles: [usize; 2],
@@ -291,6 +292,26 @@ pub struct Attention<'a> {
     /// With pages, `batch` is 1, `length` counts the query rows of all
     /// sequences, and `key_length` is the size of the cache. There is no mask.
     pub pages: Option<Pages<'a>>,
+}
+
+/// Inputs of [`Backend::gated_delta`]. Only the last dimension of the first three is
+/// packed.
+#[derive(Debug, Clone, Copy)]
+pub struct GatedDelta<'a> {
+    /// `[length, key_heads, key_dim]`
+    pub query: View<'a>,
+    /// `[length, key_heads, key_dim]`
+    pub key: View<'a>,
+    /// `[length, heads, value_dim]`
+    pub value: View<'a>,
+    /// `F32`, `[length, heads]`
+    pub decay: View<'a>,
+    /// `F32`, `[length, heads]`
+    pub rate: View<'a>,
+    /// `F32`, `[slots, heads, key_dim, value_dim]`. This is changed.
+    pub state: View<'a>,
+    /// Which rows belong to which sequence. The pages are not used.
+    pub pages: Pages<'a>,
 }
 
 /// What a device has to provide.
@@ -400,6 +421,25 @@ pub trait Backend: Send + Sync + fmt::Debug {
     ) -> Result<()>;
     /// `out` is `[batch, heads, length, value_dim]`.
     fn attention(&self, policy: KernelPolicy, inputs: Attention<'_>, out: View<'_>) -> Result<()>;
+    /// `x` is `[length, channels]`, `weight` is `[size, channels]` with the oldest
+    /// position first, and `state` is `[slots, size - 1, channels]`. It has the
+    /// last rows of each sequence and is changed. All have the same type. Only the
+    /// last dimension of `x` is packed.
+    fn causal_conv1d(
+        &self,
+        x: View<'_>,
+        weight: View<'_>,
+        state: View<'_>,
+        pages: Pages<'_>,
+        out: View<'_>,
+    ) -> Result<()>;
+    /// `out` is `[length, heads, value_dim]`.
+    fn gated_delta(
+        &self,
+        policy: KernelPolicy,
+        inputs: GatedDelta<'_>,
+        out: View<'_>,
+    ) -> Result<()>;
     /// `I32` positions of the largest values in the last dimension. The first
     /// one wins a tie.
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()>;

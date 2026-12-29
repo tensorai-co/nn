@@ -3,6 +3,7 @@
 
 template <typename T>
 struct Dense {
+  static const int RUNNING = STAGES - 2;
   static const int STAGED = STAGES * COLUMNS * DEPTH * sizeof(T), SPARE = 0;
   const T *weight, *matrix;
   int first, rows, dim;

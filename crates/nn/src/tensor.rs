@@ -204,7 +204,8 @@ impl Tensor {
         self.copy_to_new(dtype)
     }
 
-    /// The same values in another shape.
+    /// The same values in another shape. They are only copied if there is no other
+    /// way.
     pub fn reshape(&self, shape: impl Into<Vec<usize>>) -> Result<Self> {
         let shape = shape.into();
         if count(&shape) != Some(self.len()) {
@@ -213,10 +214,14 @@ impl Tensor {
                 self.shape()
             )));
         }
-        let mut tensor = self.contiguous()?;
-        let offset = tensor.layout.offset;
+        let mut tensor = self.clone();
+        if let Some(layout) = self.layout.reshape(shape.clone()) {
+            tensor.layout = layout;
+            return Ok(tensor);
+        }
+        tensor = self.contiguous()?;
         tensor.layout = Layout {
-            offset,
+            offset: tensor.layout.offset,
             ..Layout::contiguous(shape)
         };
         Ok(tensor)

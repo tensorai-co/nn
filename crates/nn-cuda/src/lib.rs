@@ -14,8 +14,8 @@ use blas::{Blas, Product};
 use context::{Arg, Block, Context, Memory};
 use driver::Address;
 use nn_core::{
-    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, Format, KernelInfo, KernelPolicy,
-    Layout, Norm, Pages, Quantization, Reading, Reduce, Result, Unary, View, Weight,
+    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, Format, GatedDelta, KernelInfo,
+    KernelPolicy, Layout, Norm, Pages, Quantization, Reading, Reduce, Result, Unary, View, Weight,
 };
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -46,6 +46,9 @@ const PIECE: usize = 64;
 const MOST_GROUPS: usize = 1024;
 /// The largest head size that `attention.h` can hold.
 const LARGEST_HEAD: usize = 1024;
+
+/// The largest key that `gated_delta.h` can hold
+const LARGEST_KEY: usize = 1024;
 
 /// For kernels that work with any number of threads.
 const BLOCK: Block = Block::new(256);
@@ -134,6 +137,33 @@ struct AttentionShape {
     page_length: i32,
     page_columns: i32,
     sequence_count: i32,
+}
+
+/// `DeltaMemory` in `gated_delta.h`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeltaMemory {
+    query: Address,
+    key: Address,
+    value: Address,
+    decay: Address,
+    rate: Address,
+    state: Address,
+    out: Address,
+    sequences: Address,
+}
+
+/// `DeltaShape` in `gated_delta.h`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeltaShape {
+    query: [i64; 2],
+    key: [i64; 2],
+    value: [i64; 2],
+    heads: i32,
+    key_heads: i32,
+    key_dim: i32,
+    value_dim: i32,
 }
 
 /// `RopeShape` in `rope.h`
@@ -664,6 +694,8 @@ impl Backend for Cuda {
             KernelInfo::new("grouped_linear", "portable", FLOATS, has("grouped_linear")),
             KernelInfo::new("attention", "flash", HALVES, has("attention_flash")),
             KernelInfo::new("attention", "portable", FLOATS, has("attention")),
+            KernelInfo::new("gated_delta", "split", FLOATS, has("gated_delta")),
+            KernelInfo::new("gated_delta", "portable", FLOATS, has("gated_delta")),
         ]
     }
 
@@ -1179,6 +1211,87 @@ impl Backend for Cuda {
             }
         }
         Ok(())
+    }
+
+    fn causal_conv1d(
+        &self,
+        x: View<'_>,
+        weight: View<'_>,
+        state: View<'_>,
+        pages: Pages<'_>,
+        out: View<'_>,
+    ) -> Result<()> {
+        let (size, channels, dtype) = (weight.shape()[0], weight.last(), suffix(x.dtype));
+        let sequences = pages.sequences.shape()[0];
+        let table = address(pages.sequences)?;
+        let (from, by) = (address(x)?, address(weight)?);
+        let (kept, to) = (address(state)?, address(out)?);
+        let step = x.layout.strides[0];
+        let (mut block, mut eight) = row_block(channels, &[from, by, kept, to]);
+        if step % 8 != 0 {
+            (block, eight) = (BLOCK, "");
+        }
+        let step = step as i64;
+        let name = format!("nn_causal_conv1d_{eight}{dtype}");
+        let (size, channels) = (int(size)?, int(channels)?);
+        let count = int(sequences)?;
+        let args = args![from, step, by, kept, table, to, count, size, channels];
+        let grid = [x.shape()[0], 1];
+        unsafe {
+            self.context
+                .launch("causal_conv1d", &name, grid, block, args)?;
+        }
+        if size == 1 {
+            return Ok(());
+        }
+        let name = format!("nn_causal_conv1d_keep_{dtype}");
+        let args = args![from, step, kept, table, size, channels];
+        unsafe { self.each("causal_conv1d", &name, sequences, args) }
+    }
+
+    fn gated_delta(
+        &self,
+        policy: KernelPolicy,
+        inputs: GatedDelta<'_>,
+        out: View<'_>,
+    ) -> Result<()> {
+        let [query, key, value] = [inputs.query, inputs.key, inputs.value];
+        let (dim, value_dim) = (key.last(), value.last());
+        let memory = DeltaMemory {
+            query: address(query)?,
+            key: address(key)?,
+            value: address(value)?,
+            decay: address(inputs.decay)?,
+            rate: address(inputs.rate)?,
+            state: address(inputs.state)?,
+            out: address(out)?,
+            sequences: address(inputs.pages.sequences)?,
+        };
+        let steps = |view: View<'_>| [0, 1].map(|i| view.layout.strides[i] as i64);
+        let shape = DeltaShape {
+            query: steps(query),
+            key: steps(key),
+            value: steps(value),
+            heads: int(value.shape()[1])?,
+            key_heads: int(key.shape()[1])?,
+            key_dim: int(dim)?,
+            value_dim: int(value_dim)?,
+        };
+        // Whether everything can be read 8 values at a time
+        let mut steps = shape.query.iter().chain(&shape.key);
+        let is_even = is_aligned(&[memory.query, memory.key]) && steps.all(|step| step % 8 == 0);
+        let can_split = dim <= 128 && dim % 32 == 0 && is_even;
+        let kernels = [("split", can_split), ("portable", dim <= LARGEST_KEY)];
+        let kernel = self.choose("gated_delta", query.dtype, policy, &kernels)?;
+        let (block, split) = match kernel {
+            "split" => (Block::new(dim as u32), "split_"),
+            _ => (Block::new(32), ""),
+        };
+        let name = format!("nn_gated_delta_{split}{}", suffix(query.dtype));
+        let sequences = inputs.pages.sequences.shape()[0];
+        let grid = [sequences * value.shape()[1] * value_dim.div_ceil(32), 1];
+        let args = args![memory, shape];
+        unsafe { self.context.launch("gated_delta", &name, grid, block, args) }
     }
 
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {

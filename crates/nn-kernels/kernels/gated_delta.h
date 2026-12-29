@@ -1,0 +1,200 @@
+#include "recurrent.h"
+
+template <typename T>
+struct DeltaMemory {
+  const T *query;
+  const T *key;
+  const T *value;
+  const float *decay;
+  const float *rate;
+  float *state;
+  T *out;
+  const int *sequences;
+};
+
+struct DeltaShape {
+  int64 query[2], key[2], value[2];  // strides of the rows and the heads
+  int heads, key_heads, key_dim, value_dim;
+};
+
+// The most values in a key
+#define NN_LARGEST_KEY 1024
+
+NN_FN float sum_of_warp(float value) {
+  #pragma unroll
+  for (int step = 16; step > 0; step /= 2) value += __shfl_xor_sync(0xffffffff, value, step);
+  return value;
+}
+
+// Where the parts for one head of one sequence are, and for 32 columns of it.
+template <typename T>
+struct DeltaPlace {
+  Sequence sequence;
+  int head, column;
+  const T *query, *key, *value;
+  const float *decay, *rate;
+  float *state;
+  T *out;
+
+  NN_FN DeltaPlace(const DeltaMemory<T> &m, const DeltaShape &s, int index, int lane)
+      : sequence(m.sequences, index / ((s.value_dim + 31) / 32) / s.heads) {
+    const int parts = (s.value_dim + 31) / 32;
+    head = index / parts % s.heads;
+    column = index % parts * 32 + lane;
+    const int key_head = head / (s.heads / s.key_heads), at = has_column(s) ? column : 0;
+    query = m.query + sequence.first * s.query[0] + key_head * s.query[1];
+    key = m.key + sequence.first * s.key[0] + key_head * s.key[1];
+    value = m.value + sequence.first * s.value[0] + head * s.value[1] + at;
+    const int64 place = (int64)sequence.first * s.heads + head;
+    decay = m.decay + place;
+    rate = m.rate + place;
+    out = m.out + place * s.value_dim + at;
+    state = m.state + ((int64)sequence.slot * s.heads + head) * s.key_dim * s.value_dim + at;
+  }
+  NN_FN bool has_column(const DeltaShape &s) const { return column < s.value_dim; }
+  NN_FN void next(const DeltaShape &s) {
+    query += s.query[0];
+    key += s.key[0];
+    value += s.value[0];
+    decay += s.heads;
+    rate += s.heads;
+    out += (int64)s.heads * s.value_dim;
+  }
+};
+
+// What the values of a key and a query add up to.
+struct DeltaSums {
+  float keys, queries, both, known, found;
+};
+
+// One block of 32 threads for each 32 columns of a state. A column depends on
+// no other one, so each thread takes one, and goes through all rows.
+template <typename T>
+NN_FN void gated_delta(const DeltaMemory<T> &m, const DeltaShape &s) {
+  __shared__ float2 row[NN_LARGEST_KEY];  // key and query
+  const int dim = s.key_dim;
+  DeltaPlace<T> at(m, s, blockIdx.x, threadIdx.x);
+  const bool is_new = at.sequence.is_new();
+  const float scale = 1.0f / sqrtf(dim);
+
+  for (int t = 0; t < at.sequence.rows; t++) {
+    DeltaSums sums = {};
+    for (int i = threadIdx.x; i < dim; i += 32) {
+      const float2 pair = {to_float(at.key[i]), to_float(at.query[i])};
+      sums.keys += pair.x * pair.x;
+      sums.queries += pair.y * pair.y;
+      sums.both += pair.x * pair.y;
+      row[i] = pair;
+    }
+    const float keys = 1.0f / sqrtf(sum_of_warp(sums.keys) + 1e-6f);
+    const float queries = scale / sqrtf(sum_of_warp(sums.queries) + 1e-6f);
+    const float both = sum_of_warp(sums.both) * keys * queries;
+    __syncthreads();
+    if (at.has_column(s)) {
+      const bool is_empty = is_new && t == 0;
+      // What the state says for this key and for this query
+      for (int i = 0; i < dim; i++) {
+        const float old = is_empty ? 0.0f : at.state[(int64)i * s.value_dim];
+        sums.known += row[i].x * old;
+        sums.found += row[i].y * old;
+      }
+      const float keep = *at.decay;
+      const float change = (to_float(*at.value) - sums.known * keys * keep) * *at.rate;
+      for (int i = 0; i < dim; i++) {
+        float &value = at.state[(int64)i * s.value_dim];
+        value = (is_empty ? 0.0f : value * keep) + row[i].x * change * keys;
+      }
+      *at.out = from_float<T>(sums.found * queries * keep + both * change);
+    }
+    __syncthreads();
+    at.next(s);
+  }
+}
+
+// The same for keys of 32, 64, 96 or 128 values that are read 8 at a time. For each
+// 32 of them, 32 more threads share the work. So each one can keep its part of the
+// column in registers, and only has to wait for the others once for each row.
+template <typename T>
+NN_FN void gated_delta_split(const DeltaMemory<T> &m, const DeltaShape &s) {
+  // Two of them take turns, so that nobody has to wait before writing.
+  __shared__ DeltaSums shared[2][4][32];
+  const int lane = threadIdx.x % 32, part = threadIdx.x / 32, parts = s.key_dim / 32;
+  DeltaPlace<T> at(m, s, blockIdx.x, lane);
+  const int rows = at.sequence.rows;
+  if (rows == 0) return;
+  const bool is_new = at.sequence.is_new(), has_column = at.has_column(s);
+  const float scale = 1.0f / sqrtf(s.key_dim);
+
+  float *state = at.state + (int64)part * 32 * s.value_dim;
+  float column[32];
+  #pragma unroll
+  for (int i = 0; i < 32; i++) column[i] = is_new ? 0.0f : state[(int64)i * s.value_dim];
+
+  float next_key[4][8], next_query[4][8], next_value;
+  const auto read = [&] {
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+      read_eight(at.key + part * 32 + i * 8, next_key[i]);
+      read_eight(at.query + part * 32 + i * 8, next_query[i]);
+    }
+    next_value = to_float(*at.value);
+  };
+  read();
+  for (int t = 0; t < rows; t++) {
+    float key[32], query[32];
+    DeltaSums sums = {};
+    #pragma unroll
+    for (int i = 0; i < 32; i++) {
+      key[i] = next_key[i / 8][i % 8];
+      query[i] = next_query[i / 8][i % 8];
+      sums.keys += key[i] * key[i];
+      sums.queries += query[i] * query[i];
+      sums.both += key[i] * query[i];
+      sums.known += key[i] * column[i];
+      sums.found += query[i] * column[i];
+    }
+    const float value = next_value, keep = *at.decay, rate = *at.rate;
+    T *out = at.out;
+    // The next row can arrive while the threads wait for each other.
+    if (t + 1 < rows) {
+      at.next(s);
+      read();
+    }
+    shared[t % 2][part][lane] = sums;
+    __syncthreads();
+    sums = shared[t % 2][0][lane];
+    #pragma unroll
+    for (int other = 1; other < 4; other++) {
+      if (other >= parts) break;
+      const DeltaSums more = shared[t % 2][other][lane];
+      sums.keys += more.keys;
+      sums.queries += more.queries;
+      sums.both += more.both;
+      sums.known += more.known;
+      sums.found += more.found;
+    }
+    const float keys = 1.0f / sqrtf(sums.keys + 1e-6f);
+    const float queries = scale / sqrtf(sums.queries + 1e-6f);
+    // What the state says for this key and for this query
+    const float change = (value - sums.known * keys * keep) * rate;
+    if (part == 0 && has_column) {
+      const float result = sums.found * keep + sums.both * keys * change;
+      *out = from_float<T>(result * queries);
+    }
+    const float step = change * keys;
+    #pragma unroll
+    for (int i = 0; i < 32; i++) column[i] = column[i] * keep + key[i] * step;
+  }
+  if (!has_column) return;
+  #pragma unroll
+  for (int i = 0; i < 32; i++) state[(int64)i * s.value_dim] = column[i];
+}
+
+#define DEFINE(NAME, T)                                                             \
+  NN_KERNEL nn_gated_delta_##NAME(DeltaMemory<T> m, DeltaShape s) {                 \
+    gated_delta<T>(m, s);                                                           \
+  }                                                                                 \
+  NN_KERNEL nn_gated_delta_split_##NAME(DeltaMemory<T> m, DeltaShape s) {           \
+    gated_delta_split<T>(m, s);                                                     \
+  }
+NN_FOR_FLOATS(DEFINE)

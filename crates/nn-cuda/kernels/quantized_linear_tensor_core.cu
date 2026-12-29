@@ -12,6 +12,9 @@ struct Quantized {
   // Memory is much faster with fewer and larger pieces, so several tiles arrive
   // together. There is room for those in use and the next ones.
   static const int PIECE = 64, TOGETHER = PIECE / WIDTH;
+  // A piece starts only TOGETHER steps before it is needed. With two tiles in each,
+  // that is one step later than the rows of x.
+  static const int RUNNING = TOGETHER - 1 < STAGES - 2 ? TOGETHER - 1 : STAGES - 2;
   static const int STAGED = 2 * COLUMNS * PIECE, SPARE = COLUMNS * DEPTH * sizeof(T);
   Codes weight;
   int group, first;

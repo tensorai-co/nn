@@ -24,7 +24,7 @@ fn main() -> Result<()> {
         ("FP8", Format::F8E4M3, [128, 128]),
         ("4-bit", Format::I4, [1, 128]),
     ] {
-        for count in [1, 32, 512, 2048] {
+        for count in [1, 8, 32, 64, 128, 256, 512, 2048] {
             let label = format!("{count} x 4096 to 4096, {name}");
             time(&device, "linear", &label, |device| {
                 let x = Tensor::zeros([count, 4096], DType::BF16, device)?;
@@ -80,6 +80,7 @@ fn main() -> Result<()> {
                     pages: (i * pages..(i + 1) * pages).collect(),
                     cached,
                     new,
+                    state: i,
                 })
                 .collect();
             let shape = [1, 8, sequences * pages * 64, 128];
@@ -89,6 +90,33 @@ fn main() -> Result<()> {
             let pages = Pages::new(64, &list, device)?;
             let options = AttentionOptions::new().causal(true).pages(pages);
             Ok(move || nn::attention(&q, &k, &v, &options))
+        })?;
+    }
+    for (sequences, new) in [(1, 1), (64, 1), (1, 4096), (8, 512)] {
+        let label = format!("{sequences} of {new} tokens");
+        let list: Vec<Sequence> = (0..sequences)
+            .map(|state| Sequence {
+                pages: vec![0],
+                cached: 1,
+                new,
+                state,
+            })
+            .collect();
+        let (pages, count) = (Pages::new(8192, &list, &device)?, sequences * new);
+        time(&device, "causal_conv1d", &label, |device| {
+            let x = Tensor::zeros([count, 8192], DType::BF16, device)?;
+            let weight = Tensor::zeros([4, 8192], DType::BF16, device)?;
+            let state = Tensor::zeros([sequences, 3, 8192], DType::BF16, device)?;
+            let pages = pages.clone();
+            Ok(move || nn::causal_conv1d(&x, &weight, &state, &pages))
+        })?;
+        time(&device, "gated_delta", &label, |device| {
+            let k = Tensor::zeros([count, 16, 128], DType::BF16, device)?;
+            let v = Tensor::zeros([count, 32, 128], DType::BF16, device)?;
+            let rate = Tensor::zeros([count, 32], DType::F32, device)?;
+            let state = Tensor::zeros([sequences, 32, 128, 128], DType::F32, device)?;
+            let pages = pages.clone();
+            Ok(move || nn::gated_delta(&k, &k, &v, &rate, &rate, &state, &pages))
         })?;
     }
     for rows in [1, 32] {
