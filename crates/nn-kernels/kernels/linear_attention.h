@@ -1,7 +1,11 @@
 #include "recurrent.h"
 
+// Two rules for the state share these kernels. With `CORRECTS`, keys and queries are
+// scaled to a length of 1, and the state only takes in how far it is from the value.
+// Otherwise it takes in the whole value.
+
 template <typename T>
-struct DeltaMemory {
+struct TableMemory {
   const T *query;
   const T *key;
   const T *value;
@@ -12,7 +16,7 @@ struct DeltaMemory {
   const int *sequences;
 };
 
-struct DeltaShape {
+struct TableShape {
   int64 query[2], key[2], value[2];  // strides of the rows and the heads
   int heads, key_heads, key_dim, value_dim;
 };
@@ -28,7 +32,7 @@ NN_FN float sum_of_warp(float value) {
 
 // Where the parts for one head of one sequence are, and for 32 columns of it.
 template <typename T>
-struct DeltaPlace {
+struct TablePlace {
   Sequence sequence;
   int head, column;
   const T *query, *key, *value;
@@ -36,7 +40,7 @@ struct DeltaPlace {
   float *state;
   T *out;
 
-  NN_FN DeltaPlace(const DeltaMemory<T> &m, const DeltaShape &s, int index, int lane)
+  NN_FN TablePlace(const TableMemory<T> &m, const TableShape &s, int index, int lane)
       : sequence(m.sequences, index / ((s.value_dim + 31) / 32) / s.heads) {
     const int parts = (s.value_dim + 31) / 32;
     head = index / parts % s.heads;
@@ -51,8 +55,8 @@ struct DeltaPlace {
     out = m.out + place * s.value_dim + at;
     state = m.state + ((int64)sequence.slot * s.heads + head) * s.key_dim * s.value_dim + at;
   }
-  NN_FN bool has_column(const DeltaShape &s) const { return column < s.value_dim; }
-  NN_FN void next(const DeltaShape &s) {
+  NN_FN bool has_column(const TableShape &s) const { return column < s.value_dim; }
+  NN_FN void next(const TableShape &s) {
     query += s.query[0];
     key += s.key[0];
     value += s.value[0];
@@ -63,22 +67,22 @@ struct DeltaPlace {
 };
 
 // What the values of a key and a query add up to.
-struct DeltaSums {
+struct TableSums {
   float keys, queries, both, known, found;
 };
 
 // One block of 32 threads for each 32 columns of a state. A column depends on
 // no other one, so each thread takes one, and goes through all rows.
-template <typename T>
-NN_FN void gated_delta(const DeltaMemory<T> &m, const DeltaShape &s) {
+template <bool CORRECTS, typename T>
+NN_FN void linear_attention(const TableMemory<T> &m, const TableShape &s) {
   __shared__ float2 row[NN_LARGEST_KEY];  // key and query
   const int dim = s.key_dim;
-  DeltaPlace<T> at(m, s, blockIdx.x, threadIdx.x);
+  TablePlace<T> at(m, s, blockIdx.x, threadIdx.x);
   const bool is_new = at.sequence.is_new();
   const float scale = 1.0f / sqrtf(dim);
 
   for (int t = 0; t < at.sequence.rows; t++) {
-    DeltaSums sums = {};
+    TableSums sums = {};
     for (int i = threadIdx.x; i < dim; i += 32) {
       const float2 pair = {to_float(at.key[i]), to_float(at.query[i])};
       sums.keys += pair.x * pair.x;
@@ -86,8 +90,11 @@ NN_FN void gated_delta(const DeltaMemory<T> &m, const DeltaShape &s) {
       sums.both += pair.x * pair.y;
       row[i] = pair;
     }
-    const float keys = 1.0f / sqrtf(sum_of_warp(sums.keys) + 1e-6f);
-    const float queries = scale / sqrtf(sum_of_warp(sums.queries) + 1e-6f);
+    float keys = 1.0f, queries = 1.0f;
+    if (CORRECTS) {
+      keys = 1.0f / sqrtf(sum_of_warp(sums.keys) + 1e-6f);
+      queries = scale / sqrtf(sum_of_warp(sums.queries) + 1e-6f);
+    }
     const float both = sum_of_warp(sums.both) * keys * queries;
     __syncthreads();
     if (at.has_column(s)) {
@@ -99,7 +106,8 @@ NN_FN void gated_delta(const DeltaMemory<T> &m, const DeltaShape &s) {
         sums.found += row[i].y * old;
       }
       const float keep = *at.decay;
-      const float change = (to_float(*at.value) - sums.known * keys * keep) * *at.rate;
+      const float known = CORRECTS ? sums.known * keys * keep : 0.0f;
+      const float change = (to_float(*at.value) - known) * *at.rate;
       for (int i = 0; i < dim; i++) {
         float &value = at.state[(int64)i * s.value_dim];
         value = (is_empty ? 0.0f : value * keep) + row[i].x * change * keys;
@@ -111,15 +119,15 @@ NN_FN void gated_delta(const DeltaMemory<T> &m, const DeltaShape &s) {
   }
 }
 
-// The same for keys of 32, 64, 96 or 128 values that are read 8 at a time. For each
+// The same for keys of 32, 64 or up to 256 values that are read 8 at a time. For each
 // 32 of them, 32 more threads share the work. So each one can keep its part of the
 // column in registers, and only has to wait for the others once for each row.
-template <typename T>
-NN_FN void gated_delta_split(const DeltaMemory<T> &m, const DeltaShape &s) {
+template <bool CORRECTS, typename T>
+NN_FN void linear_attention_split(const TableMemory<T> &m, const TableShape &s) {
   // Two of them take turns, so that nobody has to wait before writing.
-  __shared__ DeltaSums shared[2][4][32];
+  __shared__ TableSums shared[2][8][32];
   const int lane = threadIdx.x % 32, part = threadIdx.x / 32, parts = s.key_dim / 32;
-  DeltaPlace<T> at(m, s, blockIdx.x, lane);
+  TablePlace<T> at(m, s, blockIdx.x, lane);
   const int rows = at.sequence.rows;
   if (rows == 0) return;
   const bool is_new = at.sequence.is_new(), has_column = at.has_column(s);
@@ -142,7 +150,7 @@ NN_FN void gated_delta_split(const DeltaMemory<T> &m, const DeltaShape &s) {
   read();
   for (int t = 0; t < rows; t++) {
     float key[32], query[32];
-    DeltaSums sums = {};
+    TableSums sums = {};
     #pragma unroll
     for (int i = 0; i < 32; i++) {
       key[i] = next_key[i / 8][i % 8];
@@ -164,19 +172,20 @@ NN_FN void gated_delta_split(const DeltaMemory<T> &m, const DeltaShape &s) {
     __syncthreads();
     sums = shared[t % 2][0][lane];
     #pragma unroll
-    for (int other = 1; other < 4; other++) {
+    for (int other = 1; other < 8; other++) {
       if (other >= parts) break;
-      const DeltaSums more = shared[t % 2][other][lane];
+      const TableSums more = shared[t % 2][other][lane];
       sums.keys += more.keys;
       sums.queries += more.queries;
       sums.both += more.both;
       sums.known += more.known;
       sums.found += more.found;
     }
-    const float keys = 1.0f / sqrtf(sums.keys + 1e-6f);
-    const float queries = scale / sqrtf(sums.queries + 1e-6f);
+    const float keys = CORRECTS ? 1.0f / sqrtf(sums.keys + 1e-6f) : 1.0f;
+    const float queries = CORRECTS ? scale / sqrtf(sums.queries + 1e-6f) : 1.0f;
     // What the state says for this key and for this query
-    const float change = (value - sums.known * keys * keep) * rate;
+    const float known = CORRECTS ? sums.known * keys * keep : 0.0f;
+    const float change = (value - known) * rate;
     if (part == 0 && has_column) {
       const float result = sums.found * keep + sums.both * keys * change;
       *out = from_float<T>(result * queries);
@@ -191,10 +200,16 @@ NN_FN void gated_delta_split(const DeltaMemory<T> &m, const DeltaShape &s) {
 }
 
 #define DEFINE(NAME, T)                                                             \
-  NN_KERNEL nn_gated_delta_##NAME(DeltaMemory<T> m, DeltaShape s) {                 \
-    gated_delta<T>(m, s);                                                           \
+  NN_KERNEL nn_gated_delta_##NAME(TableMemory<T> m, TableShape s) {                 \
+    linear_attention<true, T>(m, s);                                                \
   }                                                                                 \
-  NN_KERNEL nn_gated_delta_split_##NAME(DeltaMemory<T> m, DeltaShape s) {           \
-    gated_delta_split<T>(m, s);                                                     \
+  NN_KERNEL nn_gated_delta_split_##NAME(TableMemory<T> m, TableShape s) {           \
+    linear_attention_split<true, T>(m, s);                                          \
+  }                                                                                 \
+  NN_KERNEL nn_selective_scan_##NAME(TableMemory<T> m, TableShape s) {              \
+    linear_attention<false, T>(m, s);                                               \
+  }                                                                                 \
+  NN_KERNEL nn_selective_scan_split_##NAME(TableMemory<T> m, TableShape s) {        \
+    linear_attention_split<false, T>(m, s);                                         \
   }
 NN_FOR_FLOATS(DEFINE)

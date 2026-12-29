@@ -40,7 +40,7 @@ then multiply groups of rows by different weights. Only that part belongs here.
 
 - **Layers:** `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`,
   `attention`
-- **Layers with a state of fixed size:** `gated_delta`, `causal_conv1d`
+- **Layers with a state of fixed size:** `gated_delta`, `selective_scan`, `causal_conv1d`
 - **Positions:** `rope`, `rope_interleaved`
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
   `sum`, `mean`, `max`, `softmax`
@@ -125,7 +125,11 @@ order, so its results are already in the right places.
 - [ ] `attention` is about 10% slower than PyTorch on an L40S for 4096 tokens.
 - [ ] A fast `attention` for more head sizes. Others use the portable version,
       which can be over 100 times slower. Latent attention (576 and 512) is one
-      of them.
+      of them. A block of its rows does not fit into the fast memory of a block on
+      Ampere GPUs, so it needs another way to split the work.
+- [ ] `attention` with heads of 512, as in Gemma 4, takes 5 times as long as with 256,
+      where twice as long would be normal. The results of a thread may not fit into its
+      registers, but this was not checked.
 - [ ] Merge operations that always follow each other. Each GPU call costs the CPU
       about 3 µs, nearly all of it in NVIDIA's driver, and the GPU at least a few
       more. One token takes hundreds of calls.

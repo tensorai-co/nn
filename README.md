@@ -98,8 +98,9 @@ in one cache that is divided into pages. `Pages` tells `attention` which pages
 belong to which sequence.
 
 Newer models also have layers that remember something of a fixed size, however long
-the text gets: `gated_delta` keeps a table for each head, and `causal_conv1d` the last
-few positions. `Pages` also says which of these states belongs to which sequence.
+the text gets: `gated_delta` and `selective_scan` keep a table for each head, and
+`causal_conv1d` the last few positions. `Pages` also says which of these states belongs to
+which sequence.
 
 ## Quantized weights
 
@@ -139,7 +140,7 @@ quantized. Inputs and results stay in `F32`, `F16` or `BF16`.
 | Group | Functions |
 |---|---|
 | Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `attention` |
-| Layers with a state | `gated_delta`, `causal_conv1d` |
+| Layers with a state | `gated_delta`, `selective_scan`, `causal_conv1d` |
 | Positions | `rope`, `rope_interleaved`, `rope_frequencies` |
 | Activations | `silu`, `swiglu`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax` |
 | Math | `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul` |
@@ -157,7 +158,7 @@ still missing, and what belongs in `nn`.
 
 ## Choose a kernel
 
-A kernel is one way to run an operation. Four operations have several:
+A kernel is one way to run an operation. Five operations have several:
 
 | Operation | Kernel | Runs on |
 |---|---|---|
@@ -168,8 +169,8 @@ A kernel is one way to run an operation. Four operations have several:
 | `grouped_linear` | `portable` | Every GPU |
 | `attention` | `flash` | `F16` and `BF16` on Ampere GPUs and later, common head sizes |
 | `attention` | `portable` | Every GPU |
-| `gated_delta` | `split` | Every GPU, for keys of 32, 64, 96 or 128 values |
-| `gated_delta` | `portable` | Every GPU |
+| `gated_delta`, `selective_scan` | `split` | Every GPU, for keys of 32, 64 or up to 256 values |
+| `gated_delta`, `selective_scan` | `portable` | Every GPU |
 
 The first one that fits is used, or `portable` where it is faster for the size at
 hand. `nn::kernels(&device)` lists them. To compare results, or to look for a

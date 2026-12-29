@@ -1,4 +1,4 @@
-use nn_core::{DType, GatedDelta, Result};
+use nn_core::{DType, LinearAttention, Result, Rule};
 
 use super::{check_dtype, check_float, like, shape_error};
 use crate::{Pages, Tensor};
@@ -102,8 +102,49 @@ pub fn gated_delta(
     state: &Tensor,
     pages: &Pages,
 ) -> Result<Tensor> {
-    const NAME: &str = "gated_delta";
-    check_float(NAME, query)?;
+    let inputs = [query, key, value, decay, rate];
+    linear_attention(Rule::GatedDelta, inputs, state, pages)
+}
+
+/// Linear attention that adds up what it has seen, as in the state space models of
+/// Mamba-2.
+///
+/// It has the same inputs as [`gated_delta`], with a simpler rule. Each head has a
+/// table, and for each position, in order:
+///
+/// 1. The table fades: it is multiplied by `decay`.
+/// 2. `value`, multiplied by `rate`, is added for `key`.
+/// 3. The result is what the table has for `query`.
+///
+/// Nothing is scaled. Papers about state space models call `key` B, `query` C, and
+/// `value` x.
+#[doc(alias = "mamba2")]
+#[doc(alias = "ssm")]
+#[doc(alias = "retention")]
+pub fn selective_scan(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    decay: &Tensor,
+    rate: &Tensor,
+    state: &Tensor,
+    pages: &Pages,
+) -> Result<Tensor> {
+    let inputs = [query, key, value, decay, rate];
+    linear_attention(Rule::SelectiveScan, inputs, state, pages)
+}
+
+fn linear_attention(
+    rule: Rule,
+    [query, key, value, decay, rate]: [&Tensor; 5],
+    state: &Tensor,
+    pages: &Pages,
+) -> Result<Tensor> {
+    let name = match rule {
+        Rule::GatedDelta => "gated_delta",
+        Rule::SelectiveScan => "selective_scan",
+    };
+    check_float(name, query)?;
     for (other, dtype) in [
         (key, query.dtype()),
         (value, query.dtype()),
@@ -111,7 +152,7 @@ pub fn gated_delta(
         (rate, DType::F32),
         (state, DType::F32),
     ] {
-        check_dtype(NAME, other, dtype)?;
+        check_dtype(name, other, dtype)?;
         query.check_device(other)?;
     }
     query.check_device(pages.positions())?;
@@ -142,12 +183,13 @@ pub fn gated_delta(
         }
     };
     pages.check_states(value.shape()[0], slots)?;
-    check_packed(NAME, state)?;
+    check_packed(name, state)?;
     let (query, key, value) = (packed_rows(query)?, packed_rows(key)?, packed_rows(value)?);
     let (decay, rate) = (decay.contiguous()?, rate.contiguous()?);
     let out = like(&value)?;
     if !out.is_empty() {
-        let inputs = GatedDelta {
+        let inputs = LinearAttention {
+            rule,
             query: query.view(),
             key: key.view(),
             value: value.view(),
@@ -159,7 +201,7 @@ pub fn gated_delta(
         let device = query.device();
         device
             .backend()
-            .gated_delta(device.policy(), inputs, out.view())?;
+            .linear_attention(device.policy(), inputs, out.view())?;
     }
     Ok(out)
 }

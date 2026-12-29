@@ -395,6 +395,8 @@ fn attention_options() {
         [2, 2, 1, 5000, 128, 128, 4096],
         [4, 4, 3, 3000, 32, 32, 2000],
         [2, 1, 100, 200, 192, 128, 33],
+        [2, 1, 150, 300, 512, 512, 90],
+        [4, 2, 1, 3000, 512, 512, 2500],
         [2, 1, 20, 40, 576, 512, 100],
         [1, 1, 10, 20, 24, 1000, 1],
     ];
@@ -446,7 +448,14 @@ fn attention_options() {
 #[test]
 fn attention_with_pages() {
     let mut ran = Vec::new();
-    for (page_length, dim) in [(16, 64), (64, 128), (7, 80), (256, 40), (128, 192)] {
+    for (page_length, dim) in [
+        (16, 64),
+        (64, 128),
+        (7, 80),
+        (256, 40),
+        (128, 192),
+        (64, 512),
+    ] {
         // How many positions are cached and how many are new
         let mut random_sizes = Random::new(5);
         let mut lengths = vec![(0, 200), (300, 1), (0, 0), (1000, 1), (64, 64), (5, 130)];
@@ -552,21 +561,36 @@ fn causal_conv1d() {
 }
 
 #[test]
-fn gated_delta() {
+fn linear_attention() {
+    type Run = fn([&Tensor; 5], &Tensor, &Pages) -> Result<Tensor>;
+    let gated_delta: Run =
+        |[q, k, v, decay, rate], state, pages| nn::gated_delta(q, k, v, decay, rate, state, pages);
+    let selective_scan: Run = |[q, k, v, decay, rate], state, pages| {
+        nn::selective_scan(q, k, v, decay, rate, state, pages)
+    };
     let count = LENGTHS.iter().map(|(_, new)| new).sum();
-    let mut ran = Vec::new();
-    for dtype in FLOATS {
-        for [heads, key_heads, dim, value_dim] in [
-            [8, 8, 128, 128],
-            [6, 2, 128, 40],
-            [4, 2, 32, 32],
-            [2, 1, 96, 65],
-            [2, 1, 24, 100],
-            [1, 1, 200, 7],
-        ] {
+    for (name, run) in [
+        ("gated_delta", gated_delta),
+        ("selective_scan", selective_scan),
+    ] {
+        let mut ran = Vec::new();
+        for (dtype, sizes) in FLOATS.into_iter().flat_map(|dtype| {
+            let sizes = [
+                [8, 8, 128, 128],
+                [6, 2, 128, 40],
+                [4, 1, 256, 64],
+                [2, 2, 160, 33],
+                [4, 2, 32, 32],
+                [2, 1, 96, 65],
+                [2, 1, 24, 100],
+                [1, 1, 200, 7],
+            ];
+            sizes.map(|sizes| (dtype, sizes))
+        }) {
+            let [heads, key_heads, dim, value_dim] = sizes;
             let label = format!("{heads} heads, {key_heads} for keys, {dim} to {value_dim}");
             let limit = tolerance(dtype);
-            ran.extend(compare("gated_delta", dtype, limit, &label, |device| {
+            ran.extend(compare(name, dtype, limit, &label, |device| {
                 // Queries, keys and values are often parts of one tensor.
                 let wide = random(&[count, key_heads, 2 * dim], dtype, 1, device)?;
                 let q = wide.slice(2, 0..dim)?;
@@ -580,12 +604,12 @@ fn gated_delta() {
                 let state = [slots, heads, dim, value_dim];
                 let state = random(&state, DType::F32, 5, device)?;
                 let pages = with_states(&LENGTHS, device)?;
-                let y = nn::gated_delta(&q, &k, &v, &share(3)?, &share(4)?, &state, &pages)?;
+                let y = run([&q, &k, &v, &share(3)?, &share(4)?], &state, &pages)?;
                 both(&y, &state)
             }));
         }
+        check_all_ran(name, &ran);
     }
-    check_all_ran("gated_delta", &ran);
 }
 
 #[test]

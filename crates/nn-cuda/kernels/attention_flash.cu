@@ -264,6 +264,7 @@ NN_FN void join(const AttentionMemory<T> &m, const AttentionShape &s, const floa
   DEFINE_DIM(NAME, T, 192, 128, 64, 32)                                                       \
   DEFINE_DIM(NAME, T, 192, 192, 64, 32)                                                       \
   DEFINE_DIM(NAME, T, 256, 256, 64, 64)                                                       \
+  DEFINE_DIM(NAME, T, 512, 512, 64, 16)                                                       \
   NN_KERNEL nn_attention_flash_join_##NAME(AttentionMemory<T> m, AttentionShape s,            \
                                            const float *sums, const float2 *stats,            \
                                            int parts) {                                       \

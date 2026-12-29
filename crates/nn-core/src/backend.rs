@@ -294,10 +294,21 @@ pub struct Attention<'a> {
     pub pages: Option<Pages<'a>>,
 }
 
-/// Inputs of [`Backend::gated_delta`]. Only the last dimension of the first three is
-/// packed.
+/// How a state takes in a new value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// It moves towards the value, for queries and keys of length 1.
+    GatedDelta,
+    /// It adds the value.
+    SelectiveScan,
+}
+
+/// Inputs of [`Backend::linear_attention`]. Only the last dimension of the first three
+/// is packed.
 #[derive(Debug, Clone, Copy)]
-pub struct GatedDelta<'a> {
+pub struct LinearAttention<'a> {
+    /// How the state changes
+    pub rule: Rule,
     /// `[length, key_heads, key_dim]`
     pub query: View<'a>,
     /// `[length, key_heads, key_dim]`
@@ -434,10 +445,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
         out: View<'_>,
     ) -> Result<()>;
     /// `out` is `[length, heads, value_dim]`.
-    fn gated_delta(
+    fn linear_attention(
         &self,
         policy: KernelPolicy,
-        inputs: GatedDelta<'_>,
+        inputs: LinearAttention<'_>,
         out: View<'_>,
     ) -> Result<()>;
     /// `I32` positions of the largest values in the last dimension. The first

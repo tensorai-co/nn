@@ -15,7 +15,7 @@ pub use math::{
     silu, softplus, sub, sum, swiglu, tanh,
 };
 pub use norm::{layer_norm, rms_norm, softmax};
-pub use recurrent::{causal_conv1d, gated_delta};
+pub use recurrent::{causal_conv1d, gated_delta, selective_scan};
 pub use select::{argmax, argsort, cat, embedding, gather, top_k};
 
 use nn_core::{DType, Error, Result};

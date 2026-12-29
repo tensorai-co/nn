@@ -10,8 +10,8 @@ mod error;
 mod layout;
 
 pub use backend::{
-    Attention, Backend, Binary, Buffer, DeviceKind, Format, GatedDelta, KernelInfo, KernelPolicy,
-    Norm, Pages, Quantization, Reading, Reduce, Unary, View, Weight,
+    Attention, Backend, Binary, Buffer, DeviceKind, Format, KernelInfo, KernelPolicy,
+    LinearAttention, Norm, Pages, Quantization, Reading, Reduce, Rule, Unary, View, Weight,
 };
 pub use dtype::{DType, Element};
 pub use error::{Error, Result};

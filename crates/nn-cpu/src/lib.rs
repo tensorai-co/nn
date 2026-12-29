@@ -8,8 +8,8 @@ use std::sync::{PoisonError, RwLock};
 
 use half::{bf16, f16};
 use nn_core::{
-    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, GatedDelta, KernelInfo,
-    KernelPolicy, Layout, Norm, Pages, Reading, Reduce, Result, Unary, View, Weight,
+    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, KernelInfo, KernelPolicy, Layout,
+    LinearAttention, Norm, Pages, Reading, Reduce, Result, Rule, Unary, View, Weight,
 };
 use rayon::prelude::*;
 
@@ -243,7 +243,10 @@ impl Backend for Cpu {
     }
 
     fn kernels(&self) -> Vec<KernelInfo> {
-        ["linear", "grouped_linear", "attention", "gated_delta"]
+        let operations = ["linear", "grouped_linear", "attention"];
+        operations
+            .into_iter()
+            .chain(["gated_delta", "selective_scan"])
             .map(|operation| {
                 KernelInfo::new(
                     operation,
@@ -252,7 +255,7 @@ impl Backend for Cpu {
                     true,
                 )
             })
-            .into()
+            .collect()
     }
 
     fn allocate(&self, bytes: usize) -> Result<Buffer> {
@@ -617,7 +620,16 @@ impl Backend for Cpu {
         store_f32(out, &values)
     }
 
-    fn gated_delta(&self, _: KernelPolicy, inputs: GatedDelta<'_>, out: View<'_>) -> Result<()> {
+    fn linear_attention(
+        &self,
+        _: KernelPolicy,
+        inputs: LinearAttention<'_>,
+        out: View<'_>,
+    ) -> Result<()> {
+        let run = match inputs.rule {
+            Rule::GatedDelta => ops::gated_delta,
+            Rule::SelectiveScan => ops::selective_scan,
+        };
         let views = [inputs.query, inputs.key, inputs.value];
         let views = [views[0], views[1], views[2], inputs.decay, inputs.rate];
         let loaded = views.map(load_f32);
@@ -637,7 +649,7 @@ impl Backend for Cpu {
                 for row in rows.first..rows.first + rows.count {
                     let at = row * heads + head;
                     let from = (row * key_heads + head * key_heads / heads) * key_dim;
-                    ops::gated_delta(
+                    run(
                         [&query[from..][..key_dim], &key[from..][..key_dim]],
                         &value[at * value_dim..][..value_dim],
                         [decay[at], rate[at]],

@@ -14,8 +14,9 @@ use blas::{Blas, Product};
 use context::{Arg, Block, Context, Memory};
 use driver::Address;
 use nn_core::{
-    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, Format, GatedDelta, KernelInfo,
-    KernelPolicy, Layout, Norm, Pages, Quantization, Reading, Reduce, Result, Unary, View, Weight,
+    Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, Format, KernelInfo, KernelPolicy,
+    Layout, LinearAttention, Norm, Pages, Quantization, Reading, Reduce, Result, Rule, Unary, View,
+    Weight,
 };
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -37,6 +38,7 @@ const FLASH: &[(usize, usize, usize, usize)] = &[
     (192, 128, 64, 32),
     (192, 192, 64, 32),
     (256, 256, 64, 64),
+    (512, 512, 64, 16),
 ];
 /// As in `grouped_tensor_core.h`
 const COLUMNS: usize = 128;
@@ -47,7 +49,7 @@ const MOST_GROUPS: usize = 1024;
 /// The largest head size that `attention.h` can hold.
 const LARGEST_HEAD: usize = 1024;
 
-/// The largest key that `gated_delta.h` can hold
+/// The largest key that `linear_attention.h` can hold
 const LARGEST_KEY: usize = 1024;
 
 /// For kernels that work with any number of threads.
@@ -139,10 +141,10 @@ struct AttentionShape {
     sequence_count: i32,
 }
 
-/// `DeltaMemory` in `gated_delta.h`
+/// `TableMemory` in `linear_attention.h`
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DeltaMemory {
+struct TableMemory {
     query: Address,
     key: Address,
     value: Address,
@@ -153,10 +155,10 @@ struct DeltaMemory {
     sequences: Address,
 }
 
-/// `DeltaShape` in `gated_delta.h`
+/// `TableShape` in `linear_attention.h`
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DeltaShape {
+struct TableShape {
     query: [i64; 2],
     key: [i64; 2],
     value: [i64; 2],
@@ -694,8 +696,15 @@ impl Backend for Cuda {
             KernelInfo::new("grouped_linear", "portable", FLOATS, has("grouped_linear")),
             KernelInfo::new("attention", "flash", HALVES, has("attention_flash")),
             KernelInfo::new("attention", "portable", FLOATS, has("attention")),
-            KernelInfo::new("gated_delta", "split", FLOATS, has("gated_delta")),
-            KernelInfo::new("gated_delta", "portable", FLOATS, has("gated_delta")),
+            KernelInfo::new("gated_delta", "split", FLOATS, has("linear_attention")),
+            KernelInfo::new("gated_delta", "portable", FLOATS, has("linear_attention")),
+            KernelInfo::new("selective_scan", "split", FLOATS, has("linear_attention")),
+            KernelInfo::new(
+                "selective_scan",
+                "portable",
+                FLOATS,
+                has("linear_attention"),
+            ),
         ]
     }
 
@@ -1249,15 +1258,19 @@ impl Backend for Cuda {
         unsafe { self.each("causal_conv1d", &name, sequences, args) }
     }
 
-    fn gated_delta(
+    fn linear_attention(
         &self,
         policy: KernelPolicy,
-        inputs: GatedDelta<'_>,
+        inputs: LinearAttention<'_>,
         out: View<'_>,
     ) -> Result<()> {
+        let operation = match inputs.rule {
+            Rule::GatedDelta => "gated_delta",
+            Rule::SelectiveScan => "selective_scan",
+        };
         let [query, key, value] = [inputs.query, inputs.key, inputs.value];
         let (dim, value_dim) = (key.last(), value.last());
-        let memory = DeltaMemory {
+        let memory = TableMemory {
             query: address(query)?,
             key: address(key)?,
             value: address(value)?,
@@ -1268,7 +1281,7 @@ impl Backend for Cuda {
             sequences: address(inputs.pages.sequences)?,
         };
         let steps = |view: View<'_>| [0, 1].map(|i| view.layout.strides[i] as i64);
-        let shape = DeltaShape {
+        let shape = TableShape {
             query: steps(query),
             key: steps(key),
             value: steps(value),
@@ -1280,18 +1293,21 @@ impl Backend for Cuda {
         // Whether everything can be read 8 values at a time
         let mut steps = shape.query.iter().chain(&shape.key);
         let is_even = is_aligned(&[memory.query, memory.key]) && steps.all(|step| step % 8 == 0);
-        let can_split = dim <= 128 && dim % 32 == 0 && is_even;
+        let can_split = dim <= 256 && dim % 32 == 0 && is_even;
         let kernels = [("split", can_split), ("portable", dim <= LARGEST_KEY)];
-        let kernel = self.choose("gated_delta", query.dtype, policy, &kernels)?;
+        let kernel = self.choose(operation, query.dtype, policy, &kernels)?;
         let (block, split) = match kernel {
             "split" => (Block::new(dim as u32), "split_"),
             _ => (Block::new(32), ""),
         };
-        let name = format!("nn_gated_delta_{split}{}", suffix(query.dtype));
+        let name = format!("nn_{operation}_{split}{}", suffix(query.dtype));
         let sequences = inputs.pages.sequences.shape()[0];
         let grid = [sequences * value.shape()[1] * value_dim.div_ceil(32), 1];
         let args = args![memory, shape];
-        unsafe { self.context.launch("gated_delta", &name, grid, block, args) }
+        unsafe {
+            self.context
+                .launch("linear_attention", &name, grid, block, args)
+        }
     }
 
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {

@@ -118,6 +118,14 @@ fn main() -> Result<()> {
             let pages = pages.clone();
             Ok(move || nn::gated_delta(&k, &k, &v, &rate, &rate, &state, &pages))
         })?;
+        time(&device, "selective_scan", &label, |device| {
+            let k = Tensor::zeros([count, 1, 128], DType::BF16, device)?;
+            let v = Tensor::zeros([count, 64, 64], DType::BF16, device)?;
+            let rate = Tensor::zeros([count, 64], DType::F32, device)?;
+            let state = Tensor::zeros([sequences, 64, 128, 64], DType::F32, device)?;
+            let pages = pages.clone();
+            Ok(move || nn::selective_scan(&k, &k, &v, &rate, &rate, &state, &pages))
+        })?;
     }
     for rows in [1, 32] {
         let label = format!("{rows} x 131072");

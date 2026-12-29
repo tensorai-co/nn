@@ -229,6 +229,22 @@ pub fn gated_delta(
     }
 }
 
+/// The same for the rule that adds each value to the state.
+pub fn selective_scan(
+    [query, key]: [&[f32]; 2],
+    value: &[f32],
+    [decay, rate]: [f32; 2],
+    state: &mut [f32],
+    out: &mut [f32],
+) {
+    for ((row, k), q) in state.chunks_mut(value.len()).zip(key).zip(query) {
+        for ((s, v), out) in row.iter_mut().zip(value).zip(out.iter_mut()) {
+            *s = *s * decay + k * v * rate;
+            *out += q * *s;
+        }
+    }
+}
+
 /// Positions of the largest values, largest first. NaN comes last.
 pub fn largest(row: &[f32], count: usize) -> Vec<i32> {
     let before = |a: f32, b: f32| a > b || (b.is_nan() && !a.is_nan());

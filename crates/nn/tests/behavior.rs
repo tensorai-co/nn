@@ -279,13 +279,13 @@ fn sequences_in_pages_equal_each_one_alone() {
     }
 }
 
-/// Runs both layers that have a state. `slots` has one for each sequence.
+/// Runs all layers that have a state. `slots` has one for each sequence.
 fn with_states(
     inputs: &[Tensor; 6],
-    states: &[Tensor; 2],
+    states: &[Tensor; 3],
     sequences: &[(usize, usize, usize)],
     device: &Device,
-) -> nn::Result<[Tensor; 2]> {
+) -> nn::Result<[Tensor; 3]> {
     let sequences: Vec<_> = sequences
         .iter()
         .map(|&(cached, new, state)| Sequence {
@@ -300,6 +300,7 @@ fn with_states(
     Ok([
         nn::causal_conv1d(x, weight, &states[0], &pages)?,
         nn::gated_delta(q, q, v, decay, rate, &states[1], &pages)?,
+        nn::selective_scan(q, q, v, decay, rate, &states[2], &pages)?,
     ])
 }
 
@@ -323,6 +324,7 @@ fn states_can_be_filled_in_any_number_of_steps() {
             [
                 random(&[3, 3, 6], 7, &device),
                 random(&[3, 4, 16, 5], 8, &device),
+                random(&[3, 4, 16, 5], 9, &device),
             ]
         };
         let all = with_states(&part(0..LENGTH), &states(), &[(0, LENGTH, 1)], &device).unwrap();
