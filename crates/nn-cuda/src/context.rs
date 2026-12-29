@@ -1,8 +1,8 @@
 //! One GPU: its context, its queue of work, its memory and its kernels.
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    ffi::{CString, c_int, c_void},
+    collections::{BTreeMap, HashMap, VecDeque},
+    ffi::{CString, c_int, c_uint, c_void},
     fmt,
     mem::MaybeUninit,
     ptr,
@@ -13,13 +13,19 @@ use nn_core::{Error, Result};
 
 use crate::{
     KERNELS, TARGETS,
-    driver::{Address, Api, Handle, NO_BINARY},
+    driver::{Address, Api, Handle, NO_BINARY, NOT_READY},
 };
 
 const CAPABILITY_MAJOR: c_int = 75;
 const CAPABILITY_MINOR: c_int = 76;
 const PROCESSORS: c_int = 16;
 const MAX_SHARED_BYTES: c_int = 8;
+const NO_TIMING: c_uint = 2;
+
+/// Larger copies to the GPU wait, because they would need the memory twice.
+const SMALL: usize = 1 << 20;
+/// How many copies of one size can be on their way to the GPU
+const MAX_WRITES: usize = 64;
 
 /// A GPU that has been opened.
 pub struct Context {
@@ -34,6 +40,8 @@ pub struct Context {
     stream: Handle,
     /// Free blocks by size, ready to be used again
     pool: Mutex<BTreeMap<usize, Vec<Address>>>,
+    /// Places for copies by size, the one used longest ago first
+    staging: Mutex<BTreeMap<usize, VecDeque<Staging>>>,
     modules: Mutex<HashMap<&'static str, Result<Handle>>>,
     functions: Mutex<HashMap<String, Handle>>,
 }
@@ -91,6 +99,7 @@ impl Context {
             handle,
             stream,
             pool: Mutex::default(),
+            staging: Mutex::default(),
             modules: Mutex::default(),
             functions: Mutex::default(),
         })
@@ -160,9 +169,69 @@ impl Context {
         Ok(())
     }
 
+    /// Free and total memory in bytes.
+    pub fn memory(&self) -> Result<(usize, usize)> {
+        self.enter()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: both are valid for the call.
+        let code = unsafe { (self.api.memory_info)(&mut free, &mut total) };
+        self.api.check("cuMemGetInfo", code)?;
+        Ok((free, total))
+    }
+
+    /// Memory for a copy that nothing uses anymore.
+    fn staging(&self, bytes: usize, limit: usize) -> Result<Staging> {
+        let size = block_size(bytes);
+        {
+            let mut pool = lock(&self.staging);
+            let blocks = pool.entry(size).or_default();
+            if let Some(first) = blocks.front() {
+                if blocks.len() >= limit {
+                    first.wait(self.api)?;
+                }
+                if first.is_done(self.api)?
+                    && let Some(first) = blocks.pop_front()
+                {
+                    return Ok(first);
+                }
+            }
+        }
+        let (mut memory, mut event) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: both are valid for the call.
+        unsafe {
+            let code = (self.api.host_allocate)(&mut memory, size);
+            self.api.check("cuMemAllocHost", code)?;
+            let code = (self.api.event_create)(&mut event, NO_TIMING);
+            self.api.check("cuEventCreate", code)?;
+        }
+        Ok(Staging {
+            memory: memory.cast(),
+            size,
+            event,
+        })
+    }
+
+    /// Gives it back. It is used again only after its event.
+    fn release(&self, staging: Staging) {
+        lock(&self.staging)
+            .entry(staging.size)
+            .or_default()
+            .push_back(staging);
+    }
+
+    /// Marks this place in the queue.
+    fn record(&self, staging: &Staging) -> Result<()> {
+        // SAFETY: the event and the stream live until the program ends.
+        let code = unsafe { (self.api.event_record)(staging.event, self.stream) };
+        self.api.check("cuEventRecord", code)
+    }
+
     /// Copies bytes to the GPU, after all work that is already queued.
     pub fn write(&self, to: Address, bytes: &[u8]) -> Result<()> {
         self.enter()?;
+        if bytes.len() <= SMALL {
+            return self.write_small(to, bytes);
+        }
         // SAFETY: the caller has checked that `to` has room. `bytes` stays
         // borrowed until the copy is done.
         let code =
@@ -170,6 +239,41 @@ impl Context {
         let waited = self.wait();
         self.api.check("cuMemcpyHtoDAsync", code)?;
         waited
+    }
+
+    /// The same without waiting.
+    fn write_small(&self, to: Address, bytes: &[u8]) -> Result<()> {
+        let staging = self.staging(bytes.len(), MAX_WRITES)?;
+        // SAFETY: the memory has room for the bytes, and no copy uses it now. The
+        // next one waits for the event. The caller has checked `to`.
+        let code = unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), staging.memory, bytes.len());
+            (self.api.copy_in)(to, staging.memory.cast(), bytes.len(), self.stream)
+        };
+        let copied = self.api.check("cuMemcpyHtoDAsync", code);
+        let recorded = self.record(&staging);
+        self.release(staging);
+        copied.and(recorded)
+    }
+
+    /// Queues copying bytes from the GPU.
+    pub fn start_read(self: &Arc<Self>, from: Address, bytes: usize) -> Result<Reading> {
+        self.enter()?;
+        let reading = Reading {
+            staging: Some(self.staging(bytes, usize::MAX)?),
+            bytes,
+            context: self.clone(),
+        };
+        if let Some(staging) = &reading.staging {
+            // SAFETY: the memory has room for the bytes, and no copy uses it now.
+            // The caller has checked `from`.
+            let code =
+                unsafe { (self.api.copy_out)(staging.memory.cast(), from, bytes, self.stream) };
+            let copied = self.api.check("cuMemcpyDtoHAsync", code);
+            self.record(staging)?;
+            copied?;
+        }
+        Ok(reading)
     }
 
     /// Copies bytes from the GPU, after all work that is already queued.
@@ -349,6 +453,69 @@ impl Drop for Memory {
             .entry(self.size)
             .or_default()
             .push(self.address);
+    }
+}
+
+/// Main memory that the GPU can reach directly, and an event that comes after the
+/// last copy. Both stay until the program ends.
+struct Staging {
+    memory: *mut u8,
+    size: usize,
+    event: Handle,
+}
+
+// SAFETY: only one owner uses the memory, and the driver allows its handles to be
+// used from any thread.
+unsafe impl Send for Staging {}
+
+impl Staging {
+    fn is_done(&self, api: &Api) -> Result<bool> {
+        // SAFETY: the event lives until the program ends.
+        match unsafe { (api.event_query)(self.event) } {
+            NOT_READY => Ok(false),
+            code => api.check("cuEventQuery", code).map(|()| true),
+        }
+    }
+
+    fn wait(&self, api: &Api) -> Result<()> {
+        // SAFETY: as above.
+        let code = unsafe { (api.event_wait)(self.event) };
+        api.check("cuEventSynchronize", code)
+    }
+}
+
+/// Bytes on their way from the GPU.
+pub struct Reading {
+    context: Arc<Context>,
+    /// Only missing while it is dropped
+    staging: Option<Staging>,
+    bytes: usize,
+}
+
+impl nn_core::Reading for Reading {
+    fn is_done(&self) -> Result<bool> {
+        self.context.enter()?;
+        let done = |staging: &Staging| staging.is_done(self.context.api);
+        self.staging.as_ref().map_or(Ok(true), done)
+    }
+
+    fn wait(&self) -> Result<Vec<u8>> {
+        let Some(staging) = &self.staging else {
+            return Ok(Vec::new());
+        };
+        self.context.enter()?;
+        staging.wait(self.context.api)?;
+        // SAFETY: the memory has this many bytes, and the copy into it is done.
+        let bytes = unsafe { std::slice::from_raw_parts(staging.memory, self.bytes) };
+        Ok(bytes.to_vec())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if let Some(staging) = self.staging.take() {
+            self.context.release(staging);
+        }
     }
 }
 

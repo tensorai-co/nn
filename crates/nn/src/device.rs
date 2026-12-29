@@ -78,6 +78,15 @@ impl Device {
         self.backend.arch()
     }
 
+    /// The memory of this device, or `None` if it uses main memory.
+    ///
+    /// `nn` keeps memory that it does not need anymore, to use it again. That
+    /// memory is not free.
+    pub fn memory(&self) -> Result<Option<Memory>> {
+        let memory = self.backend.memory()?;
+        Ok(memory.map(|(free, total)| Memory { free, total }))
+    }
+
     /// Waits until all queued work is done.
     pub fn synchronize(&self) -> Result<()> {
         self.backend.synchronize()
@@ -90,6 +99,15 @@ impl Device {
     pub(crate) fn policy(&self) -> KernelPolicy {
         self.policy
     }
+}
+
+/// The memory of a device, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    /// What no program uses
+    pub free: usize,
+    /// All of it
+    pub total: usize,
 }
 
 /// The kernels a device can choose from, for operations with more than one.

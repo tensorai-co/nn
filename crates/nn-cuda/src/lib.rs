@@ -15,7 +15,7 @@ use context::{Arg, Block, Context, Memory};
 use driver::Address;
 use nn_core::{
     Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, Format, KernelInfo, KernelPolicy,
-    Layout, Norm, Pages, Quantization, Reduce, Result, Unary, View, Weight,
+    Layout, Norm, Pages, Quantization, Reading, Reduce, Result, Unary, View, Weight,
 };
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -38,6 +38,12 @@ const FLASH: &[(usize, usize, usize, usize)] = &[
     (192, 192, 64, 32),
     (256, 256, 64, 64),
 ];
+/// As in `grouped_tensor_core.h`
+const COLUMNS: usize = 128;
+/// As in `quantized_linear_tensor_core.cu`
+const PIECE: usize = 64;
+/// The most matrices that `group_parts.h` can tell apart
+const MOST_GROUPS: usize = 1024;
 /// The largest head size that `attention.h` can hold.
 const LARGEST_HEAD: usize = 1024;
 
@@ -70,6 +76,27 @@ struct Strided {
     shape: [i64; MAX_DIMS],
     a: [i64; MAX_DIMS],
     b: [i64; MAX_DIMS],
+}
+
+impl Strided {
+    /// The same for groups of `size` neighbors, if everything is a multiple of it.
+    fn grouped(mut self, size: usize) -> Option<Self> {
+        const LAST: usize = MAX_DIMS - 1;
+        let size = size as i64;
+        let strides = [&self.a, &self.b].map(|strides| strides.split_at(LAST));
+        let is_multiple = |value: &i64| value % size == 0;
+        let fits = |(outer, last): (&[i64], &[i64])| last == [1] && outer.iter().all(is_multiple);
+        if size == 1 || !is_multiple(&self.shape[LAST]) || !strides.into_iter().all(fits) {
+            return None;
+        }
+        self.shape[LAST] /= size;
+        for strides in [&mut self.a, &mut self.b] {
+            strides[..LAST]
+                .iter_mut()
+                .for_each(|stride| *stride /= size);
+        }
+        Some(self)
+    }
 }
 
 /// `AttentionMemory` in `attention_shape.h`
@@ -127,10 +154,18 @@ struct RopeShape {
 #[derive(Clone, Copy)]
 struct GroupedShape {
     count: i32,
-    groups: i32,
     rows: i32,
     dim: i32,
     block_rows: i32,
+}
+
+/// What `group_parts.h` writes.
+struct Parts {
+    order: Memory,
+    parts: Memory,
+    count: usize,
+    /// The most rows in each
+    size: usize,
 }
 
 /// `Codes` in `quantized.h`
@@ -268,6 +303,33 @@ impl Cuda {
         unsafe { self.context.launch(module, name, [rows, 1], BLOCK, args) }
     }
 
+    /// Splits rows into parts with the same group, for `grouped_tensor_core.h`.
+    fn group_parts(&self, groups: View<'_>, count: usize, matrices: usize) -> Result<Parts> {
+        // More rows in each block save reading, if there are that many.
+        let size = if count > 32 * matrices { 64 } else { 32 };
+        // Each group can end with a part that is not full.
+        let most = (matrices + 1).min(count) + count / size;
+        let parts = Parts {
+            order: self.context.allocate(count * 4)?,
+            parts: self.context.allocate(most * 12)?,
+            count: most,
+            size,
+        };
+        let args = args![
+            address(groups)?,
+            parts.order.address,
+            parts.parts.address,
+            int(count)?,
+            int(matrices)?,
+            int(size)?,
+            int(most)?,
+        ];
+        // SAFETY: the arguments match the kernel, and both blocks have room for what
+        // it writes.
+        unsafe { self.each("group_parts", "nn_group_parts", 1, args)? };
+        Ok(parts)
+    }
+
     /// Writes the positions that sort each row to `out`.
     fn sort(&self, x: View<'_>, descending: bool, out: Address) -> Result<()> {
         // `PART` in `sort.h`
@@ -336,9 +398,10 @@ impl Cuda {
             && HALVES.contains(&x.dtype)
             && self.context.has("quantized_linear_tensor_core");
         let matrices = groups.map_or(1, |(_, matrices)| matrices);
+        let tensor_core = tensor_core && matrices <= MOST_GROUPS;
         // With few rows for each matrix, reading the codes takes the most time.
         // Measured on an L40S, as is the number in `grouped_linear`.
-        let mut kernels = match count <= 3 * matrices {
+        let mut kernels = match count < 2 * matrices {
             true => ["portable", "cublaslt", "tensor_core"],
             false => ["cublaslt", "tensor_core", "portable"],
         }
@@ -377,27 +440,28 @@ impl Cuda {
             // SAFETY: all three have the sizes of `product`.
             return unsafe { blas.multiply(&self.context, product, from, values.address, to) };
         }
-        let order = match groups {
-            Some((groups, _)) => {
-                let order = self.context.allocate(count * 4)?;
-                self.sort(groups, false, order.address)?;
-                Some(order)
-            }
-            None => None,
-        };
+        let parts = groups.map(|(groups, _)| self.group_parts(groups, count, matrices));
+        let parts = parts.transpose()?;
         let block_rows = self.block_rows(count, rows);
+        let [part, order] = match &parts {
+            Some(parts) => [parts.parts.address, parts.order.address],
+            None => [0, 0],
+        };
         let shape = GroupedShape {
             count: int(count)?,
-            groups: int(matrices)?,
             rows: int(rows)?,
             dim: int(dim)?,
             block_rows: int(block_rows)?,
         };
-        let name = format!("nn_quantized_linear_tensor_core_{format_name}_{dtype}");
-        let order = order.as_ref().map_or(0, |order| order.address);
-        let args = args![from, weight, picks, order, to, shape];
-        let block = grouped_block(format.bits(), 16);
-        let blocks = [count.div_ceil(block_rows), rows.div_ceil(128)];
+        let args = args![from, weight, part, order, to, shape];
+        let size = parts.as_ref().map_or(64, |parts| parts.size);
+        let name = format!("nn_quantized_linear_tensor_core_{format_name}_{size}_{dtype}");
+        // Two pieces of each row, and a tile of values
+        let block = grouped_block(size, 2 * COLUMNS * PIECE + COLUMNS * 32 * 2);
+        let blocks = parts
+            .as_ref()
+            .map_or(count.div_ceil(block_rows), |parts| parts.count);
+        let blocks = [blocks, rows.div_ceil(COLUMNS)];
         // SAFETY: as above.
         unsafe {
             self.context
@@ -423,13 +487,12 @@ impl Cuda {
     }
 }
 
-/// The block of `grouped_tensor_core.h`: four stages with a 64 x 32 tile of x
-/// and a 128 x 32 tile of the weight, one spare tile and two lists.
-fn grouped_block(weight_bits: usize, spare_bits: usize) -> Block {
-    let tile = 128 * 32;
-    let bytes = 4 * (64 * 32 * 2 + tile * weight_bits / 8) + tile * spare_bits / 8 + 2 * 64 * 4;
+/// The block of `grouped_tensor_core.h`: a list of rows, four stages with a tile of
+/// x that is 32 deep, and `weight` bytes for the matrices.
+fn grouped_block(rows: usize, weight: usize) -> Block {
+    let bytes = rows * 4 + 4 * rows * 32 * 2 + weight;
     Block {
-        threads: 256,
+        threads: 2 * COLUMNS as u32,
         shared: bytes as u32,
     }
 }
@@ -438,6 +501,21 @@ fn grouped_block(weight_bits: usize, spare_bits: usize) -> Block {
 fn address(view: View<'_>) -> Result<Address> {
     let memory = view.buffer.downcast::<Memory>()?;
     Ok(memory.address + (view.layout.offset * view.dtype.size()) as u64)
+}
+
+/// Whether these addresses allow reading 16 bytes at once.
+fn is_aligned(addresses: &[Address]) -> bool {
+    addresses.iter().all(|address| address % 16 == 0)
+}
+
+/// The block for rows of this size, and the middle of the kernel's name. Where
+/// possible, each thread takes 8 neighbors at a time.
+fn row_block(dim: usize, addresses: &[Address]) -> (Block, &'static str) {
+    if dim % 8 != 0 || !is_aligned(addresses) {
+        return (BLOCK, "");
+    }
+    let threads = (dim / 8).next_power_of_two().clamp(16, 256);
+    (Block::new(threads as u32), "eight_")
 }
 
 /// The end of a kernel's name.
@@ -608,6 +686,15 @@ impl Backend for Cuda {
         self.context.read(from, bytes)
     }
 
+    fn start_read(&self, buffer: &Buffer, offset: usize, bytes: usize) -> Result<Box<dyn Reading>> {
+        let from = buffer.downcast::<Memory>()?.address + offset as u64;
+        Ok(Box::new(self.context.start_read(from, bytes)?))
+    }
+
+    fn memory(&self) -> Result<Option<(usize, usize)>> {
+        self.context.memory().map(Some)
+    }
+
     fn synchronize(&self) -> Result<()> {
         self.context.wait()
     }
@@ -621,6 +708,13 @@ impl Backend for Cuda {
         let shape = strided(x.layout, out.layout)?;
         let items = count as i64;
         if x.dtype == out.dtype {
+            // 16 bytes at once are much faster.
+            let group = 16 / x.dtype.size();
+            if let Some(shape) = shape.grouped(group).filter(|_| is_aligned(&[from, to])) {
+                let (count, items) = (count / group, items / group as i64);
+                let args = args![from, to, items, shape];
+                return unsafe { self.spread("copy", "nn_copy_16", count, args) };
+            }
             let name = format!("nn_copy_{}", x.dtype.size());
             return unsafe { self.spread("copy", &name, count, args![from, to, items, shape]) };
         }
@@ -634,19 +728,29 @@ impl Backend for Cuda {
         let picks = from.shape.remove(dim);
         let size = to.shape.remove(dim);
         let steps = [&mut from, &mut to].map(|layout| layout.strides.remove(dim) as i64);
-        let count = x.layout.len();
+        let (from, shape) = (address(x)?, strided(&from, &to)?);
+        let to = address(out)?;
+        // As in `copy`
+        let mut group = 16 / x.dtype.size();
+        let is_multiple = steps.iter().all(|step| step % group as i64 == 0);
+        let grouped = shape.grouped(group);
+        let grouped = grouped.filter(|_| is_multiple && is_aligned(&[from, to]));
+        if grouped.is_none() {
+            group = 1;
+        }
+        let count = x.layout.len() / group;
         let args = args![
-            address(x)?,
+            from,
             address(indices)?,
-            address(out)?,
+            to,
             count as i64,
-            strided(&from, &to)?,
+            grouped.unwrap_or(shape),
             int(picks)?,
-            steps[0],
-            steps[1],
+            steps[0] / group as i64,
+            steps[1] / group as i64,
             int(size)?,
         ];
-        let name = format!("nn_index_copy_{}", x.dtype.size());
+        let name = format!("nn_index_copy_{}", group * x.dtype.size());
         unsafe { self.spread("copy", &name, count, args) }
     }
 
@@ -659,18 +763,29 @@ impl Backend for Cuda {
             Binary::Swiglu => "swiglu",
             _ => return Err(Error::NoKernel(format!("no CUDA kernel for {operation:?}"))),
         };
-        let name = format!("nn_{name}_{}", suffix(out.dtype));
+        let dtype = suffix(out.dtype);
         let shape = strided(a.layout, b.layout)?;
         let count = out.layout.len();
-        let args = args![address(a)?, address(b)?, address(out)?, count as i64, shape];
-        unsafe { self.spread("elementwise", &name, count, args) }
+        let (a, b, out) = (address(a)?, address(b)?, address(out)?);
+        if let Some(shape) = shape.grouped(8).filter(|_| is_aligned(&[a, b, out])) {
+            let args = args![a, b, out, (count / 8) as i64, shape];
+            let name = format!("nn_{name}_eight_{dtype}");
+            return unsafe { self.spread("elementwise", &name, count / 8, args) };
+        }
+        let args = args![a, b, out, count as i64, shape];
+        unsafe { self.spread("elementwise", &format!("nn_{name}_{dtype}"), count, args) }
     }
 
     fn unary(&self, operation: Unary, x: View<'_>, out: View<'_>) -> Result<()> {
-        let count = x.layout.len();
-        let name = format!("nn_unary_{}", suffix(x.dtype));
+        let mut count = x.layout.len();
+        let (from, to) = (address(x)?, address(out)?);
+        let mut name = format!("nn_unary_{}", suffix(x.dtype));
+        if count % 8 == 0 && is_aligned(&[from, to]) {
+            count /= 8;
+            name = format!("nn_unary_eight_{}", suffix(x.dtype));
+        }
         let (code, p, q) = unary_code(operation)?;
-        let args = args![address(x)?, address(out)?, count as i64, code, p, q];
+        let args = args![from, to, count as i64, code, p, q];
         unsafe { self.spread("elementwise", &name, count, args) }
     }
 
@@ -722,9 +837,14 @@ impl Backend for Cuda {
 
     fn softmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
         let (rows, dim) = rows(x);
-        let name = format!("nn_softmax_{}", suffix(x.dtype));
-        let args = args![address(x)?, address(out)?, int(dim)?];
-        unsafe { self.each("normalize", &name, rows, args) }
+        let (from, to) = (address(x)?, address(out)?);
+        let (block, eight) = row_block(dim, &[from, to]);
+        let name = format!("nn_softmax_{eight}{}", suffix(x.dtype));
+        let args = args![from, to, int(dim)?];
+        unsafe {
+            self.context
+                .launch("normalize", &name, [rows, 1], block, args)
+        }
     }
 
     fn normalize(
@@ -738,17 +858,27 @@ impl Backend for Cuda {
     ) -> Result<()> {
         let (rows, dim) = rows(x);
         let by = suffix(weight.map_or(x.dtype, |weight| weight.dtype));
-        let name = format!("nn_normalize_{}_{by}", suffix(x.dtype));
-        let args = args![
-            address(x)?,
-            weight.map_or(Ok(0), address)?,
-            bias.map_or(Ok(0), address)?,
-            address(out)?,
-            int(dim)?,
-            eps,
-            i32::from(norm == Norm::Layer),
-        ];
-        unsafe { self.each("normalize", &name, rows, args) }
+        let (from, to) = (address(x)?, address(out)?);
+        let weight = weight.map_or(Ok(0), address)?;
+        let bias = bias.map_or(Ok(0), address)?;
+        let outer = |view: View<'_>| {
+            let mut layout = view.layout.clone();
+            layout.shape.pop();
+            layout.strides.pop();
+            layout
+        };
+        let starts = strided(&outer(x), &outer(out))?;
+        let (mut block, mut eight) = row_block(dim, &[from, weight, bias, to]);
+        if starts.a.iter().any(|stride| stride % 8 != 0) {
+            (block, eight) = (BLOCK, "");
+        }
+        let name = format!("nn_normalize_{eight}{}_{by}", suffix(x.dtype));
+        let center = i32::from(norm == Norm::Layer);
+        let args = args![from, weight, bias, to, int(dim)?, eps, center, starts];
+        unsafe {
+            self.context
+                .launch("normalize", &name, [rows, 1], block, args)
+        }
     }
 
     fn embedding(&self, ids: View<'_>, weight: View<'_>, out: View<'_>) -> Result<()> {
@@ -865,8 +995,8 @@ impl Backend for Cuda {
         let (count, dim) = rows(x);
         let (matrices, rows) = (weight.shape()[0], weight.shape()[1]);
         let (from, by, to) = (address(x)?, address(weight)?, address(out)?);
-        let picks = address(groups)?;
         let tensor_core = dim.is_multiple_of(8)
+            && matrices <= MOST_GROUPS
             && from.is_multiple_of(16)
             && by.is_multiple_of(16)
             && HALVES.contains(&x.dtype)
@@ -879,25 +1009,32 @@ impl Backend for Cuda {
         }
         let kernel = self.choose("grouped_linear", x.dtype, policy, &kernels)?;
         if kernel == "tensor_core" {
-            let order = self.context.allocate(count * 4)?;
-            self.sort(groups, false, order.address)?;
-            let block_rows = self.block_rows(count, rows);
+            let parts = self.group_parts(groups, count, matrices)?;
             let shape = GroupedShape {
                 count: int(count)?,
-                groups: int(matrices)?,
                 rows: int(rows)?,
                 dim: int(dim)?,
-                block_rows: int(block_rows)?,
+                block_rows: 0,
             };
-            let name = format!("nn_grouped_linear_tensor_core_{}", suffix(x.dtype));
-            let args = args![from, by, picks, order.address, to, shape];
-            let block = grouped_block(16, 0);
-            let blocks = [count.div_ceil(block_rows), rows.div_ceil(128)];
+            let (size, dtype) = (parts.size, suffix(x.dtype));
+            let name = format!("nn_grouped_linear_tensor_core_{size}_{dtype}");
+            let args = args![
+                from,
+                by,
+                parts.parts.address,
+                parts.order.address,
+                to,
+                shape
+            ];
+            // Four stages with a tile of values
+            let block = grouped_block(size, 4 * COLUMNS * 32 * 2);
+            let blocks = [parts.count, rows.div_ceil(COLUMNS)];
             let module = "grouped_linear_tensor_core";
             return unsafe { self.context.launch(module, &name, blocks, block, args) };
         }
         let name = format!("nn_grouped_linear_{}", suffix(x.dtype));
         let blocks = [count, rows.div_ceil(8)];
+        let picks = address(groups)?;
         let args = args![from, by, picks, to, int(matrices)?, int(rows)?, int(dim)?];
         unsafe {
             self.context
@@ -913,10 +1050,11 @@ impl Backend for Cuda {
         interleaved: bool,
         out: View<'_>,
     ) -> Result<()> {
-        let count = x.layout.len() / 2;
-        let name = format!("nn_rope_{}", suffix(x.dtype));
+        let mut count = x.layout.len() / 2;
+        let mut name = format!("nn_rope_{}", suffix(x.dtype));
+        let (from, to) = (address(x)?, address(out)?);
         let stride = |i: usize| x.layout.strides[i] as i64;
-        let shape = RopeShape {
+        let mut shape = RopeShape {
             strides: [stride(0), stride(1), stride(2)],
             positions: int(positions.shape()[0])?,
             heads: int(x.shape()[1])?,
@@ -925,11 +1063,18 @@ impl Backend for Cuda {
             pairs: int(frequencies.last())?,
             interleaved: interleaved.into(),
         };
+        let is_simple = !interleaved && shape.pairs == shape.half && shape.half % 8 == 0;
+        let is_multiple = shape.strides.iter().all(|stride| stride % 8 == 0);
+        if is_simple && is_multiple && is_aligned(&[from, to]) {
+            count /= 8;
+            shape.half /= 8;
+            name = format!("nn_rope_eight_{}", suffix(x.dtype));
+        }
         let args = args![
-            address(x)?,
+            from,
             address(positions)?,
             address(frequencies)?,
-            address(out)?,
+            to,
             count as i64,
             shape,
         ];
@@ -1038,15 +1183,17 @@ impl Backend for Cuda {
 
     fn argmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
         let (rows, dim) = rows(x);
-        let name = format!("nn_top_k_{}", suffix(x.dtype));
+        let (block, eight) = row_block(dim, &[address(x)?]);
+        let name = format!("nn_top_k_{eight}{}", suffix(x.dtype));
         let values: *const () = ptr::null();
         let args = args![address(x)?, values, address(out)?, int(dim)?, 1i32];
-        unsafe { self.each("select", &name, rows, args) }
+        unsafe { self.context.launch("select", &name, [rows, 1], block, args) }
     }
 
     fn top_k(&self, x: View<'_>, values: View<'_>, indices: View<'_>) -> Result<()> {
         let (rows, dim) = rows(x);
-        let name = format!("nn_top_k_{}", suffix(x.dtype));
+        let (block, eight) = row_block(dim, &[address(x)?]);
+        let name = format!("nn_top_k_{eight}{}", suffix(x.dtype));
         let args = args![
             address(x)?,
             address(values)?,
@@ -1054,7 +1201,7 @@ impl Backend for Cuda {
             int(dim)?,
             int(values.last())?,
         ];
-        unsafe { self.each("select", &name, rows, args) }
+        unsafe { self.context.launch("select", &name, [rows, 1], block, args) }
     }
 
     fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()> {
@@ -1078,5 +1225,11 @@ mod tests {
         let s = strided(&swapped, &Layout::contiguous([3, 2, 1, 4])).unwrap();
         assert_eq!(s.shape, [1, 1, 1, 3, 2, 4]);
         assert_eq!((s.a, s.b), ([0, 0, 0, 4, 12, 1], [0, 0, 0, 8, 4, 1]));
+
+        let grouped = s.grouped(4).unwrap();
+        assert_eq!(grouped.shape, [1, 1, 1, 3, 2, 1]);
+        let strides = ([0, 0, 0, 1, 3, 1], [0, 0, 0, 2, 1, 1]);
+        assert_eq!((grouped.a, grouped.b), strides);
+        assert!(s.grouped(8).is_none() && s.grouped(1).is_none());
     }
 }

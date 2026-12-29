@@ -36,5 +36,30 @@ struct RopeShape {
       to[first] = from_float<T>(a * cos - b * sin);                                         \
       to[second] = from_float<T>(b * cos + a * sin);                                        \
     }                                                                                       \
+  }                                                                                          \
+  /* For halves where all values turn. `count` and `half` count groups of 8 pairs. */       \
+  NN_KERNEL nn_rope_eight_##NAME(const T *x, const int *positions, const float *frequencies, \
+                                 T *out, int64 count, RopeShape s) {                         \
+    for (int64 i = first_item(); i < count; i += item_step()) {                              \
+      const int at = i % s.half * 8;                                                        \
+      const int64 row = i / s.half;                                                          \
+      const int length = row % s.length, head = row / s.length % s.heads;                   \
+      const int64 batch = row / s.length / s.heads;                                          \
+      const T *from = x + batch * s.strides[0] + head * s.strides[1] + length * s.strides[2]; \
+      T *to = out + row * 2 * s.pairs + at;                                                 \
+      const int position = positions[batch % s.positions * s.length + length];              \
+      float a[8], b[8];                                                                     \
+      read_eight(from + at, a);                                                             \
+      read_eight(from + at + s.pairs, b);                                                   \
+      _Pragma("unroll") for (int k = 0; k < 8; k++) {                                       \
+        float sin, cos;                                                                     \
+        sincosf(position * frequencies[at + k], &sin, &cos);                                \
+        const float first = a[k];                                                           \
+        a[k] = first * cos - b[k] * sin;                                                    \
+        b[k] = b[k] * cos + first * sin;                                                    \
+      }                                                                                     \
+      write_eight(to, a);                                                                   \
+      write_eight(to + s.pairs, b);                                                         \
+    }                                                                                       \
   }
 NN_FOR_FLOATS(DEFINE)

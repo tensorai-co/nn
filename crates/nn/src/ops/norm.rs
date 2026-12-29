@@ -25,7 +25,12 @@ fn normalize(
         (None, Some(_)) => return shape_error(format!("`{name}` has a bias but no weight")),
         _ => {}
     }
-    let x = x.contiguous()?;
+    // Only the values of each row have to be next to each other.
+    let x = if x.strides().last() == Some(&1) {
+        x.clone()
+    } else {
+        x.contiguous()?
+    };
     let weight = weight.map(Tensor::contiguous).transpose()?;
     let bias = bias.map(Tensor::contiguous).transpose()?;
     let out = like(&x)?;

@@ -112,7 +112,7 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
   // Starts copying the rows of a cache from row `from` on.
   const auto start_cache = [&](auto to, const T *cache, int64 stride, int from, int size) {
     start_rows<KEYS>(to, cache, 0, block.key_length - from, 0, size,
-                     [&](int i) { return block.slot(from + i) * (int)stride; });
+                     [&](int i) { return block.slot(from + i) * stride; });
   };
   start_tile<ROWS, DIM>(q, query, 0, rows, 0, DIM);
   if (begin < end) start_cache(k, key, s.key[2], begin, DIM);

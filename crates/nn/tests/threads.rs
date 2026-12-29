@@ -1,4 +1,4 @@
-//! One device, used from many threads at once.
+//! One device, used from many threads at once, and without waiting for it.
 
 mod common;
 
@@ -30,5 +30,50 @@ fn many_threads_share_a_device() {
                 });
             }
         });
+    }
+}
+
+#[test]
+fn work_continues_while_values_are_read() {
+    for device in devices() {
+        // Slow enough that the small copies below overtake it if they can.
+        let size = if device == nn::Device::cpu() {
+            64
+        } else {
+            2048
+        };
+        let values = Random::new(1).floats(size * size);
+        let slow = Tensor::from_slice(&values, [size, size], &device).unwrap();
+        let mut readings = Vec::new();
+        for round in 0..200 {
+            let busy = nn::matmul(&slow, &slow).unwrap();
+            // The memory of both is used again in the next round.
+            let x = Tensor::from_slice(&[round, round + 1], [2], &device).unwrap();
+            let y = nn::cat(&[&x, &x], 0).unwrap();
+            readings.push(y.start_read().unwrap());
+            drop(busy);
+        }
+        assert!(readings[0].wait::<f32>().is_err());
+        for (round, reading) in readings.iter().enumerate().rev() {
+            let round = round as i32;
+            let expected = [round, round + 1, round, round + 1];
+            assert_eq!(reading.wait::<i32>().unwrap(), expected, "{device}");
+            assert!(reading.is_done().unwrap());
+        }
+    }
+}
+
+#[test]
+fn copies_of_any_size_arrive() {
+    for device in devices() {
+        for length in [0, 1, 255, 256, 257, 262_143, 262_144, 262_145, 1_000_000] {
+            let values: Vec<i32> = (0..length).collect();
+            let x = Tensor::from_slice(&values, [values.len()], &device).unwrap();
+            assert_eq!(x.start_read().unwrap().wait::<i32>().unwrap(), values);
+            assert_eq!(x.to_vec::<i32>().unwrap(), values);
+        }
+        if let Some(memory) = device.memory().unwrap() {
+            assert!(0 < memory.free && memory.free <= memory.total);
+        }
     }
 }

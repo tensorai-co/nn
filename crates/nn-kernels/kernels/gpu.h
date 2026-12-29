@@ -49,8 +49,9 @@ NN_FN bf16_t from_float<bf16_t>(float x) {
   return {(unsigned short)(isnan(x) ? 0x7fc0 : rounded)};
 }
 
-// Reads 8 neighbors at once, which is faster than one at a time. The address
-// must be a multiple of 16.
+// Kernels with `eight` in their name take 8 neighbors at a time, which is much
+// faster than one. All sizes and strides must be multiples of 8, and all
+// addresses multiples of 16.
 template <typename T>
 NN_FN void read_eight(const T *from, float (&to)[8]) {
   uint4 words[sizeof(T) / 2];
@@ -78,6 +79,14 @@ struct Eight<float> {
     ((float4 *)to)[1] = {values[4], values[5], values[6], values[7]};
   }
 };
+
+template <typename T>
+NN_FN void write_eight(T *to, const float (&values)[8]) {
+  Eight<T> all;
+  #pragma unroll
+  for (int k = 0; k < 8; k++) all.set(k, from_float<T>(values[k]));
+  all.write(to);
+}
 
 struct Add {
   NN_FN float operator()(float a, float b) const { return a + b; }
@@ -118,7 +127,7 @@ struct Strided {
 NN_FN void locate(const Strided &s, int64 item, int64 &a, int64 &b) {
   a = 0;
   b = 0;
-  for (int i = NN_MAX_DIMS - 1; i >= 0; i--) {
+  for (int i = NN_MAX_DIMS - 1; i >= 0 && item > 0; i--) {
     const int64 at = item % s.shape[i];
     item /= s.shape[i];
     a += at * s.a[i];

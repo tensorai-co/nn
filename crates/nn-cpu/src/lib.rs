@@ -9,9 +9,22 @@ use std::sync::{PoisonError, RwLock};
 use half::{bf16, f16};
 use nn_core::{
     Attention, Backend, Binary, Buffer, DType, DeviceKind, Error, KernelInfo, KernelPolicy, Layout,
-    Norm, Reduce, Result, Unary, View, Weight,
+    Norm, Reading, Reduce, Result, Unary, View, Weight,
 };
 use rayon::prelude::*;
+
+/// Bytes that need no copy from another device.
+struct Done(Vec<u8>);
+
+impl Reading for Done {
+    fn is_done(&self) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn wait(&self) -> Result<Vec<u8>> {
+        Ok(self.0.clone())
+    }
+}
 
 /// The CPU.
 #[derive(Debug, Default)]
@@ -241,6 +254,16 @@ impl Backend for Cpu {
         with_bytes(buffer, |from| {
             bytes.copy_from_slice(&from[offset..offset + bytes.len()]);
         })
+    }
+
+    fn start_read(&self, buffer: &Buffer, offset: usize, bytes: usize) -> Result<Box<dyn Reading>> {
+        let mut read = vec![0; bytes];
+        self.read(buffer, offset, &mut read)?;
+        Ok(Box::new(Done(read)))
+    }
+
+    fn memory(&self) -> Result<Option<(usize, usize)>> {
+        Ok(None)
     }
 
     fn synchronize(&self) -> Result<()> {

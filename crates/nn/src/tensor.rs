@@ -18,8 +18,46 @@ pub struct Tensor {
     device: Device,
 }
 
+fn check_type<T: Element>(dtype: DType) -> Result<()> {
+    if T::DTYPE == dtype {
+        return Ok(());
+    }
+    Err(Error::Shape(format!(
+        "tensor holds {dtype}, not {}; use `cast` first",
+        T::DTYPE
+    )))
+}
+
+/// Values on their way from a device. See [`Tensor::start_read`].
+pub struct Reading {
+    bytes: Box<dyn nn_core::Reading>,
+    dtype: DType,
+}
+
+impl Reading {
+    /// Whether the values are here. This does not wait.
+    pub fn is_done(&self) -> Result<bool> {
+        self.bytes.is_done()
+    }
+
+    /// Waits for the values, and for the work that was queued before them.
+    pub fn wait<T: Element>(&self) -> Result<Vec<T>> {
+        check_type::<T>(self.dtype)?;
+        Ok(T::from_bytes(&self.bytes.wait()?))
+    }
+}
+
+impl fmt::Debug for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Reading({})", self.dtype)
+    }
+}
+
 impl Tensor {
     /// Copies values to a device.
+    ///
+    /// Small tensors do not wait for the device. They are copied when it gets
+    /// there.
     ///
     /// ```
     /// # fn main() -> nn::Result<()> {
@@ -103,15 +141,9 @@ impl Tensor {
         self.layout.is_empty()
     }
 
-    /// Copies the values out. This waits for the device.
+    /// Copies the values out. This waits for all queued work on the device.
     pub fn to_vec<T: Element>(&self) -> Result<Vec<T>> {
-        if T::DTYPE != self.dtype {
-            return Err(Error::Shape(format!(
-                "tensor holds {}, not {}; use `cast` first",
-                self.dtype,
-                T::DTYPE
-            )));
-        }
+        check_type::<T>(self.dtype)?;
         Ok(T::from_bytes(&self.to_bytes()?))
     }
 
@@ -126,6 +158,33 @@ impl Tensor {
                 .read(&packed.buffer, offset, &mut bytes)?;
         }
         Ok(bytes)
+    }
+
+    /// Starts copying the values out, without waiting for them.
+    ///
+    /// Work that is queued after this does not make [`Reading::wait`] take longer.
+    /// So a program can prepare its next step while the device still works on this
+    /// one.
+    ///
+    /// ```
+    /// # fn main() -> nn::Result<()> {
+    /// let x = nn::Tensor::from_slice(&[1.0, 2.0], [2], &nn::Device::cpu())?;
+    /// let reading = nn::exp(&x)?.start_read()?;
+    /// // ... queue more work ...
+    /// let values: Vec<f32> = reading.wait()?;
+    /// # assert_eq!(values.len(), 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn start_read(&self) -> Result<Reading> {
+        let packed = self.contiguous()?;
+        let size = packed.dtype.size();
+        let (offset, bytes) = (packed.layout.offset * size, packed.len() * size);
+        let backend = self.device.backend();
+        Ok(Reading {
+            bytes: backend.start_read(&packed.buffer, offset, bytes)?,
+            dtype: self.dtype,
+        })
     }
 
     /// The same values on another device.

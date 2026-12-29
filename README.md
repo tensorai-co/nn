@@ -178,52 +178,41 @@ let flash = device.with_kernels(KernelPolicy::Named("flash"));
 
 ## Speed
 
-Milliseconds on an NVIDIA L40S with `BF16`, next to PyTorch 2.9.1. Lower is
+Milliseconds on an NVIDIA L40S with `BF16`, next to PyTorch 2.14.0. Lower is
 better.
 
 | Operation | Size | `nn` | PyTorch |
 |---|---|---|---|
-| `linear` | 1 × 4096 to 4096 | 0.018 | 0.019 |
+| `linear` | 1 × 4096 to 4096 | 0.019 | 0.019 |
 | `linear` | 512 × 4096 to 4096 | 0.064 | 0.065 |
-| `linear` | 2048 × 4096 to 16384 | 1.008 | 1.011 |
+| `linear` | 2048 × 4096 to 16384 | 1.017 | 1.010 |
 | `linear`, FP8 weight | 1 × 4096 to 4096 | 0.013 | 0.094 |
-| `linear`, FP8 weight | 512 × 4096 to 4096 | 0.091 | 0.147 |
-| `linear`, FP8 weight | 2048 × 4096 to 4096 | 0.278 | 0.387 |
-| `grouped_linear` | 256 × 2048 to 768, 128 weights | 0.537 | 3.015 |
-| `grouped_linear` | 4096 × 2048 to 768, 128 weights | 1.096 | 14.85 |
-| `attention` | 1 token, 4096 keys | 0.023 | 0.036 |
-| `attention` | 512 tokens, 512 keys | 0.024 | 0.024 |
-| `attention` | 4096 tokens, 4096 keys | 0.741 | 0.664 |
-| `attention` | 64 sequences, each 1 token and 1000 keys | 0.455 | 0.728 |
-| `attention` | 8 sequences, each 512 tokens | 0.167 | 0.100 |
-| `argsort` | 32 × 131072 | 0.445 | 0.583 |
-| `softmax` | 4096 × 4096 | 0.047 | 0.054 |
-| `rms_norm` | 4096 × 4096 | 0.031 | 0.021 |
-| `gelu` | 4096 × 4096 | 0.042 | 0.018 |
+| `linear`, FP8 weight | 512 × 4096 to 4096 | 0.092 | 0.145 |
+| `linear`, FP8 weight | 2048 × 4096 to 4096 | 0.281 | 0.351 |
+| `grouped_linear` | 256 × 2048 to 768, 128 weights | 0.537 | 0.849 |
+| `grouped_linear` | 4096 × 2048 to 768, 128 weights | 1.082 | 0.959 |
+| `attention` | 1 token, 4096 keys | 0.023 | 0.037 |
+| `attention` | 512 tokens, 512 keys | 0.025 | 0.025 |
+| `attention` | 4096 tokens, 4096 keys | 0.747 | 0.662 |
+| `attention` | 64 sequences, each 1 token and 1000 keys | 0.455 | 1.459 |
+| `attention` | 8 sequences, each 512 tokens | 0.168 | 0.199 |
+| `argsort` | 32 × 131072 | 0.449 | 0.582 |
+| `softmax` | 4096 × 4096 | 0.032 | 0.054 |
+| `rms_norm` | 4096 × 4096 | 0.021 | 0.022 |
+| `gelu` | 4096 × 4096 | 0.037 | 0.018 |
 
 - **Attention** uses 32 heads of size 128. The rows with several sequences
-  use `Pages` and 8 key heads. PyTorch gets keys that were padded and repeated
-  beforehand.
+  use `Pages` and 8 key heads. PyTorch cannot share key heads there, so it gets
+  keys and values that were padded and repeated beforehand.
 - **FP8** has no operation of its own in PyTorch, so there the weight is unpacked
   before each product.
-- **Grouped products** use the fastest of the ways we tried in PyTorch: `bmm`, or
-  a loop over the weights.
+- **Grouped products** have none either. The fastest way we found is to sort the
+  rows, pad each group to the longest one, and call `bmm` once.
 - **`linear`** uses cuBLASLt here, as PyTorch does. Without that library,
-  `tensor_core` takes 0.063, 0.107 and 1.555 ms for the first three rows.
+  `tensor_core` takes 0.063, 0.108 and 1.559 ms for the first three rows.
 
-### A whole model
-
-Tokens per second for gpt-oss-20b on the same GPU, with its published 4-bit
-weights. Higher is better.
-
-| | `nn` | Transformers 5.27.1 |
-|---|---|---|
-| Writing, 1 sequence | 105 | 18 |
-| Writing, 64 sequences | 1155 | 1120 |
-| Reading a prompt of 2048 tokens | 9864 | 4256 |
-
-Hugging Face Transformers ran with its default settings. We have
-not compared with a server such as vLLM yet.
+For whole models, [`llm`](https://github.com/tensorai-co/llm#speed) compares its
+speed with vLLM and llama.cpp.
 
 `cargo bench --features cuda` measures every kernel on your own GPU.
 

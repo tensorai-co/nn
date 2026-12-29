@@ -20,6 +20,8 @@ pub type Handle = *mut c_void;
 const OUT_OF_MEMORY: c_int = 2;
 /// The driver found no code for this GPU.
 pub const NO_BINARY: c_int = 209;
+/// The work before an event is not done yet.
+pub const NOT_READY: c_int = 600;
 
 macro_rules! api {
     ($($name:ident = $symbol:literal ($($arg:ty),*);)*) => {
@@ -53,6 +55,12 @@ api! {
     context_set = b"cuCtxSetCurrent" (Handle);
     stream_create = b"cuStreamCreate" (*mut Handle, c_uint);
     stream_wait = b"cuStreamSynchronize" (Handle);
+    event_create = b"cuEventCreate" (*mut Handle, c_uint);
+    event_record = b"cuEventRecord" (Handle, Handle);
+    event_query = b"cuEventQuery" (Handle);
+    event_wait = b"cuEventSynchronize" (Handle);
+    memory_info = b"cuMemGetInfo_v2" (*mut usize, *mut usize);
+    host_allocate = b"cuMemAllocHost_v2" (*mut *mut c_void, usize);
     memory_allocate = b"cuMemAlloc_v2" (*mut Address, usize);
     memory_free = b"cuMemFree_v2" (Address);
     copy_in = b"cuMemcpyHtoDAsync_v2" (Address, *const c_void, usize, Handle);

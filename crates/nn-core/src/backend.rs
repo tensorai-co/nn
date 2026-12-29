@@ -86,6 +86,14 @@ impl fmt::Debug for Buffer {
     }
 }
 
+/// Bytes on their way from a device.
+pub trait Reading: Send {
+    /// Whether they are here. This does not wait.
+    fn is_done(&self) -> Result<bool>;
+    /// Waits for the bytes, and for the work that was queued before them.
+    fn wait(&self) -> Result<Vec<u8>>;
+}
+
 /// Memory with a type and a layout.
 #[derive(Debug, Clone, Copy)]
 pub struct View<'a> {
@@ -303,12 +311,17 @@ pub trait Backend: Send + Sync + fmt::Debug {
 
     /// New memory with undefined contents.
     fn allocate(&self, bytes: usize) -> Result<Buffer>;
-    /// Copies bytes to the start of `buffer`.
+    /// Copies bytes to the start of `buffer`, after all queued work. It is done
+    /// with `bytes` when it returns, but the copy itself may come later.
     fn write(&self, buffer: &Buffer, bytes: &[u8]) -> Result<()>;
     /// Sets the first `bytes` bytes to 0.
     fn zero(&self, buffer: &Buffer, bytes: usize) -> Result<()>;
     /// Copies bytes out, starting `offset` bytes in.
     fn read(&self, buffer: &Buffer, offset: usize, bytes: &mut [u8]) -> Result<()>;
+    /// Queues copying `bytes` bytes out, starting `offset` bytes in.
+    fn start_read(&self, buffer: &Buffer, offset: usize, bytes: usize) -> Result<Box<dyn Reading>>;
+    /// Free and total memory in bytes, if this device has its own.
+    fn memory(&self) -> Result<Option<(usize, usize)>>;
     /// Waits for all queued work.
     fn synchronize(&self) -> Result<()>;
 
@@ -330,9 +343,9 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f32, out: View<'_>) -> Result<()>;
     /// Over the last dimension.
     fn softmax(&self, x: View<'_>, out: View<'_>) -> Result<()>;
-    /// Over the last dimension, then `* weight + bias`. Both have the same
-    /// float type, which may differ from that of `x`. A bias comes only with a
-    /// weight.
+    /// Over the last dimension, then `* weight + bias`. The other dimensions of `x`
+    /// may have any strides. `weight` and `bias` have the same float type, which may
+    /// differ from that of `x`. A bias comes only with a weight.
     fn normalize(
         &self,
         norm: Norm,

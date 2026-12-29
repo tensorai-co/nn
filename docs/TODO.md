@@ -32,6 +32,8 @@ then multiply groups of rows by different weights. Only that part belongs here.
   `tanh`, `softplus`
 - **Selection:** `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat`
 - **Tensors:** `reshape`, `transpose`, `slice`, `copy_from`, `index_copy`, `cast`
+- **Without waiting:** small copies to the GPU don't wait for it, and
+  `Tensor::start_read` reads values while the next work is already queued
 - **Float types:** `F32`, `F16`, `BF16`
 - **Weights:** also FP8, `I8`, `U8`, `I4`, `U4` and 4-bit floats, with scales
 
@@ -84,25 +86,26 @@ order, so its results are already in the right places.
 ## Speed
 
 - [ ] `grouped_linear` with a few rows for each matrix. This is the usual case when
-      a server writes text. With 4-bit weights it reads memory at less than half
-      the speed of the card, because it reads 16 bytes of a row at a time.
-- [ ] Compare a whole model with vLLM, not only with Transformers.
+      a server writes text. With 4-bit weights it takes about twice as long as
+      reading the weights from memory. Copying 128 neighboring bytes of a row at a
+      time instead of 64, and applying the scales after the product, did not help.
+- [ ] `grouped_linear` with an optional bias, as `linear` has. gpt-oss needs two
+      more calls for each product without it.
 - [ ] A real FP8 matrix product. Today FP8 weights become `BF16` first. Ada and
       later can multiply FP8 directly, but then the inputs must be FP8 too, which
       changes the results a little.
 - [ ] `linear` with quantized weights needs memory for the unpacked weight while
       it runs, if cuBLASLt is used. `tensor_core` does not, but is slower.
-- [ ] Simple math on large tensors, such as `gelu` and `rms_norm`, takes 1.5 to 2.3
-      times as long as in PyTorch.
+- [ ] `grouped_linear` with `BF16` weights and many rows is about 10% slower than
+      sorting and `bmm` in PyTorch. Few rows are faster.
+- [ ] `gelu` on large tensors takes twice as long as in PyTorch.
 - [ ] `attention` is about 10% slower than PyTorch on an L40S for 4096 tokens.
-- [ ] `attention` with `Pages` takes about 1.7 times as long as PyTorch without
-      pages when several prompts are read at once.
 - [ ] A fast `attention` for more head sizes. Others use the portable version,
       which can be over 100 times slower. Latent attention (576 and 512) is one
       of them.
-- [ ] Measure how much time goes into starting GPU work. One token takes hundreds
-      of small GPU calls. If it is a lot, merge operations that always follow each
-      other.
+- [ ] Merge operations that always follow each other. Each GPU call costs the CPU
+      about 3 µs, nearly all of it in NVIDIA's driver, and the GPU at least a few
+      more. One token takes hundreds of calls.
 - [ ] Load weights faster: copy them to the GPU in the background, from memory
       that the GPU can read directly.
 - [ ] Fast CPU versions. The CPU code is meant for checking results.

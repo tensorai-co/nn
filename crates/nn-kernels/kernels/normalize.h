@@ -2,13 +2,15 @@
 
 // One block for each row.
 
-// `weight` and `bias` may be missing. With `center`, the mean is subtracted
-// first.
+// `rows` says where each row of x starts. `weight` and `bias` may be missing.
+// With `center`, the mean is subtracted first.
 template <typename T, typename W>
 NN_FN void normalize(const T *x, const W *weight, const W *bias, T *out, int dim, float eps,
-                     bool center) {
+                     bool center, const Strided &rows) {
   __shared__ float shared[256];
-  x += (int64)blockIdx.x * dim;
+  int64 start, unused;
+  locate(rows, blockIdx.x, start, unused);
+  x += start;
   out += (int64)blockIdx.x * dim;
   float mean = 0.0f;
   if (center) {
@@ -30,6 +32,50 @@ NN_FN void normalize(const T *x, const W *weight, const W *bias, T *out, int dim
   }
 }
 
+template <typename T, typename W>
+NN_FN void normalize_eight(const T *x, const W *weight, const W *bias, T *out, int dim, float eps,
+                           bool center, const Strided &rows) {
+  __shared__ float shared[256];
+  int64 start, unused;
+  locate(rows, blockIdx.x, start, unused);
+  x += start;
+  out += (int64)blockIdx.x * dim;
+  float v[8], mean = 0.0f;
+  if (center) {
+    float sum = 0.0f;
+    for (int i = threadIdx.x * 8; i < dim; i += blockDim.x * 8) {
+      read_eight(x + i, v);
+#pragma unroll
+      for (int k = 0; k < 8; k++) sum += v[k];
+    }
+    mean = combine(shared, sum, Add()) / dim;
+  }
+  float sum = 0.0f;
+  for (int i = threadIdx.x * 8; i < dim; i += blockDim.x * 8) {
+    read_eight(x + i, v);
+#pragma unroll
+    for (int k = 0; k < 8; k++) sum += (v[k] - mean) * (v[k] - mean);
+  }
+  const float scale = 1.0f / sqrtf(combine(shared, sum, Add()) / dim + eps);
+  for (int i = threadIdx.x * 8; i < dim; i += blockDim.x * 8) {
+    float w[8];
+    read_eight(x + i, v);
+#pragma unroll
+    for (int k = 0; k < 8; k++) v[k] = (v[k] - mean) * scale;
+    if (weight) {
+      read_eight(weight + i, w);
+#pragma unroll
+      for (int k = 0; k < 8; k++) v[k] *= w[k];
+    }
+    if (bias) {
+      read_eight(bias + i, w);
+#pragma unroll
+      for (int k = 0; k < 8; k++) v[k] += w[k];
+    }
+    write_eight(out + i, v);
+  }
+}
+
 template <typename T>
 NN_FN void softmax(const T *x, T *out, int dim) {
   __shared__ float shared[256];
@@ -45,14 +91,45 @@ NN_FN void softmax(const T *x, T *out, int dim) {
     out[i] = from_float<T>(expf(to_float(x[i]) - max) / sum);
 }
 
+template <typename T>
+NN_FN void softmax_eight(const T *x, T *out, int dim) {
+  __shared__ float shared[256];
+  x += (int64)blockIdx.x * dim;
+  out += (int64)blockIdx.x * dim;
+  float v[8], max = -INFINITY, sum = 0.0f;
+  for (int i = threadIdx.x * 8; i < dim; i += blockDim.x * 8) {
+    read_eight(x + i, v);
+#pragma unroll
+    for (int k = 0; k < 8; k++) max = fmaxf(max, v[k]);
+  }
+  max = combine(shared, max, Max());
+  for (int i = threadIdx.x * 8; i < dim; i += blockDim.x * 8) {
+    read_eight(x + i, v);
+#pragma unroll
+    for (int k = 0; k < 8; k++) sum += expf(v[k] - max);
+  }
+  sum = combine(shared, sum, Add());
+  for (int i = threadIdx.x * 8; i < dim; i += blockDim.x * 8) {
+    read_eight(x + i, v);
+#pragma unroll
+    for (int k = 0; k < 8; k++) v[k] = expf(v[k] - max) / sum;
+    write_eight(out + i, v);
+  }
+}
+
 #define DEFINE_NORM(X, TX, W, TW)                                                             \
   NN_KERNEL nn_normalize_##X##_##W(const TX *x, const TW *weight, const TW *bias, TX *out,    \
-                                   int dim, float eps, int center) {                         \
-    normalize(x, weight, bias, out, dim, eps, center);                                       \
+                                   int dim, float eps, int center, Strided rows) {                         \
+    normalize(x, weight, bias, out, dim, eps, center, rows);                                       \
+  }                                                                                          \
+  NN_KERNEL nn_normalize_eight_##X##_##W(const TX *x, const TW *weight, const TW *bias,       \
+                                         TX *out, int dim, float eps, int center, Strided rows) {          \
+    normalize_eight(x, weight, bias, out, dim, eps, center, rows);                                 \
   }
 #define DEFINE(NAME, T)                                                                \
   DEFINE_NORM(NAME, T, f32, float)                                                     \
   DEFINE_NORM(NAME, T, f16, half_t)                                                    \
   DEFINE_NORM(NAME, T, bf16, bf16_t)                                                   \
-  NN_KERNEL nn_softmax_##NAME(const T *x, T *out, int dim) { softmax(x, out, dim); }
+  NN_KERNEL nn_softmax_##NAME(const T *x, T *out, int dim) { softmax(x, out, dim); } \
+  NN_KERNEL nn_softmax_eight_##NAME(const T *x, T *out, int dim) { softmax_eight(x, out, dim); }
 NN_FOR_FLOATS(DEFINE)

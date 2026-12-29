@@ -11,7 +11,7 @@ mod layout;
 
 pub use backend::{
     Attention, Backend, Binary, Buffer, DeviceKind, Format, KernelInfo, KernelPolicy, Norm, Pages,
-    Quantization, Reduce, Unary, View, Weight,
+    Quantization, Reading, Reduce, Unary, View, Weight,
 };
 pub use dtype::{DType, Element};
 pub use error::{Error, Result};

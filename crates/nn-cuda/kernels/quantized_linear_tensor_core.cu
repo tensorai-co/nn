@@ -9,7 +9,10 @@
 template <int FORMAT, typename T>
 struct Quantized {
   static const int WIDTH = DEPTH * Code<FORMAT>::BITS / 8;  // bytes in a row of a tile
-  static const int STAGE = COLUMNS * WIDTH, SPARE = COLUMNS * DEPTH * sizeof(T);
+  // Memory is much faster with fewer and larger pieces, so several tiles arrive
+  // together. There is room for those in use and the next ones.
+  static const int PIECE = 64, TOGETHER = PIECE / WIDTH;
+  static const int STAGED = 2 * COLUMNS * PIECE, SPARE = COLUMNS * DEPTH * sizeof(T);
   Codes weight;
   int group, first;
   // For the two parts of a tile that this thread turns into values: the scale in
@@ -34,7 +37,7 @@ struct Quantized {
       next[turn] = weight.scale_bits(at[turn] + 1);
     }
   }
-  NN_FN static int part_row(int turn) { return (threadIdx.x + turn * 256) / (DEPTH / 8); }
+  NN_FN static int part_row(int turn) { return (threadIdx.x + turn * COLUMNS * 2) / (DEPTH / 8); }
   // Goes on to the scale of a column, which is never left of the last one.
   NN_FN void move_to(int turn, int column) {
     if (column < end[turn]) return;
@@ -49,20 +52,32 @@ struct Quantized {
     zero[turn] = weight.zero(at[turn]);
     if (end[turn] < weight.dim) next[turn] = weight.scale_bits(at[turn] + 1);
   }
-  NN_FN void start(unsigned char *stage, int depth) {
+  NN_FN static unsigned char *piece(unsigned char *stages, int step) {
+    return stages + step / TOGETHER % 2 * COLUMNS * PIECE;
+  }
+  NN_FN void start(unsigned char *stages, int step) {
+    // This runs STAGES - 1 steps ahead. While one piece is in use, the next one is
+    // on its way.
+    const int now = step - (STAGES - 1);
+    if (step == 0) start_piece(stages, 0);
+    if (now >= 0 && now % TOGETHER == 0) start_piece(stages, now + TOGETHER);
+  }
+  NN_FN void start_piece(unsigned char *stages, int step) {
     const int64 bytes = weight.dim * Code<FORMAT>::BITS / 8;
     const unsigned char *matrix = weight.codes + (int64)group * weight.rows * bytes;
-    const int start = depth * Code<FORMAT>::BITS / 8;
-    for (int i = threadIdx.x; i < COLUMNS * WIDTH / 16; i += blockDim.x) {
-      const int row = i / (WIDTH / 16), at = i % (WIDTH / 16) * 16;
+    const int start = step * WIDTH;
+    for (int i = threadIdx.x; i < COLUMNS * PIECE / 16; i += blockDim.x) {
+      const int row = i / (PIECE / 16), at = i % (PIECE / 16) * 16;
       if (first + row < weight.rows && start + at < bytes)
-        start_copy(stage + row * WIDTH + at, matrix + (first + row) * bytes + start + at);
+        start_copy(piece(stages, step) + row * PIECE + at, matrix + (first + row) * bytes + start + at);
     }
   }
-  NN_FN TileRow<T> *ready(unsigned char *stage, unsigned char *spare, int depth) {
+  NN_FN TileRow<T> *ready(unsigned char *stages, unsigned char *spare, int step) {
+    const unsigned char *codes = piece(stages, step) + step % TOGETHER * WIDTH;
+    const int depth = step * DEPTH;
     TileRow<T> *tile = (TileRow<T> *)spare;
     #pragma unroll
-    for (int turn = 0; turn < COLUMNS * DEPTH / 8 / 256; turn++) {
+    for (int turn = 0; turn < DEPTH / 16; turn++) {
       const int row = part_row(turn), column = threadIdx.x % (DEPTH / 8) * 8;
       uint4 *to = (uint4 *)part(tile, row, column);
       if (first + row >= weight.rows || depth + column >= weight.dim) {
@@ -71,7 +86,7 @@ struct Quantized {
       }
       move_to(turn, depth + column);
       float v[8];
-      Code<FORMAT>::eight(stage + row * WIDTH, column, v);
+      Code<FORMAT>::eight(codes + row * PIECE, column, v);
       #pragma unroll
       for (int k = 0; k < 8; k++) v[k] = (v[k] - zero[turn]) * scale[turn];
       *to = {pack<T>(v[0], v[1]), pack<T>(v[2], v[3]), pack<T>(v[4], v[5]), pack<T>(v[6], v[7])};
@@ -81,12 +96,14 @@ struct Quantized {
   }
 };
 
-#define DEFINE_FORMAT(FORMAT_NAME, FORMAT, NAME, T)                                         \
-  NN_KERNEL nn_quantized_linear_tensor_core_##FORMAT_NAME##_##NAME(                         \
-      const T *x, Codes weight, const int *groups, const int *order, T *out,                \
+#define DEFINE_FORMAT(FORMAT_NAME, FORMAT, ROWS, NAME, T)                                   \
+  NN_KERNEL nn_quantized_linear_tensor_core_##FORMAT_NAME##_##ROWS##_##NAME(                \
+      const T *x, Codes weight, const int3 *parts, const int *order, T *out,                \
       GroupedShape s) {                                                                     \
-    grouped_linear(x, Quantized<FORMAT, T>(weight), groups, order, out, s);                 \
+    grouped_linear<ROWS>(x, Quantized<FORMAT, T>(weight), parts, order, out, s);                 \
   }
-#define DEFINE(NAME, T) NN_FOR_FORMATS(DEFINE_FORMAT, NAME, T)
+#define DEFINE(NAME, T)                      \
+  NN_FOR_FORMATS(DEFINE_FORMAT, 32, NAME, T) \
+  NN_FOR_FORMATS(DEFINE_FORMAT, 64, NAME, T)
 DEFINE(f16, half_t)
 DEFINE(bf16, bf16_t)

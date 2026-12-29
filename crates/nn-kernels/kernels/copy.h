@@ -70,3 +70,5 @@ DEFINE(1, unsigned char)
 DEFINE(2, unsigned short)
 DEFINE(4, unsigned)
 DEFINE(8, unsigned long long)
+// For several neighbors at once
+DEFINE(16, uint4)

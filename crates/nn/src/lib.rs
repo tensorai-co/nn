@@ -9,7 +9,7 @@ mod pages;
 mod quantized;
 mod tensor;
 
-pub use device::{Device, kernels};
+pub use device::{Device, Memory, kernels};
 pub use layers::{Embedding, LayerNorm, Linear, RmsNorm};
 pub use nn_core::{DType, DeviceKind, Element, Error, Format, KernelInfo, KernelPolicy, Result};
 pub use ops::{
@@ -20,4 +20,4 @@ pub use ops::{
 };
 pub use pages::{Pages, Sequence};
 pub use quantized::{Quantized, Weight};
-pub use tensor::Tensor;
+pub use tensor::{Reading, Tensor};

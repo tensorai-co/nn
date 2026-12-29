@@ -42,10 +42,29 @@ NN_FN void binary(const T *a, const T *b, T *out, int64 count, const Strided &s)
   }
 }
 
+// Here `count` and `s` count groups of 8 neighbors.
+template <typename F, typename T>
+NN_FN void binary_eight(const T *a, const T *b, T *out, int64 count, const Strided &s) {
+  for (int64 i = first_item(); i < count; i += item_step()) {
+    int64 at_a, at_b;
+    locate(s, i, at_a, at_b);
+    float x[8], y[8];
+    read_eight(a + at_a * 8, x);
+    read_eight(b + at_b * 8, y);
+#pragma unroll
+    for (int k = 0; k < 8; k++) x[k] = F()(x[k], y[k]);
+    write_eight(out + i * 8, x);
+  }
+}
+
 #define DEFINE_BINARY(OPERATION, F, NAME, T)                                          \
   NN_KERNEL nn_##OPERATION##_##NAME(const T *a, const T *b, T *out, int64 count,       \
                                     Strided s) {                                      \
     binary<F>(a, b, out, count, s);                                                   \
+  }                                                                                   \
+  NN_KERNEL nn_##OPERATION##_eight_##NAME(const T *a, const T *b, T *out, int64 count, \
+                                          Strided s) {                                \
+    binary_eight<F>(a, b, out, count, s);                                             \
   }
 #define DEFINE(NAME, T)                                                               \
   DEFINE_BINARY(add, Add, NAME, T)                                                    \
@@ -57,6 +76,15 @@ NN_FN void binary(const T *a, const T *b, T *out, int64 count, const Strided &s)
                             float q) {                                                \
     for (int64 i = first_item(); i < count; i += item_step())                          \
       out[i] = from_float<T>(unary(operation, to_float(x[i]), p, q));                 \
+  }                                                                                   \
+  NN_KERNEL nn_unary_eight_##NAME(const T *x, T *out, int64 count, int operation,      \
+                                  float p, float q) {                                 \
+    for (int64 i = first_item(); i < count; i += item_step()) {                        \
+      float v[8];                                                                     \
+      read_eight(x + i * 8, v);                                                       \
+      _Pragma("unroll") for (int k = 0; k < 8; k++) v[k] = unary(operation, v[k], p, q); \
+      write_eight(out + i * 8, v);                                                    \
+    }                                                                                 \
   }                                                                                   \
   NN_KERNEL nn_masked_fill_##NAME(const T *x, const unsigned char *mask, T *out,       \
                                   int64 count, Strided s, float value) {               \
