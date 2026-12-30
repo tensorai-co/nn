@@ -144,14 +144,19 @@ GPU reads fastest, without taking more memory. The results stay the same.
 |---|---|
 | Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `attention` |
 | Layers with a state | `gated_delta`, `selective_scan`, `causal_conv1d` |
+| Joined | `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`, `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates` |
 | Positions | `rope`, `rope_interleaved`, `rope_frequencies` |
-| Activations | `silu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax` |
+| Activations | `silu`, `glu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax` |
 | Math | `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul` |
 | Over a dimension | `sum`, `mean`, `max`, `weighted_sum` |
 | Selection | `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat` |
 
 `grouped_linear` multiplies each row by its own choice of several weights. A
 mixture of experts needs this.
+
+The joined functions do what several others do one after the other, such as adding and then
+normalizing. Every GPU call takes about 3 µs, even if there is almost nothing to do, so fewer
+calls make a model faster when it writes one token at a time.
 
 `Linear`, `Embedding`, `RmsNorm` and `LayerNorm` hold weights and call the
 function of the same name.

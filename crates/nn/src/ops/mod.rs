@@ -2,6 +2,7 @@
 //! the output.
 
 mod attention;
+mod joined;
 mod linear;
 mod math;
 mod norm;
@@ -9,13 +10,17 @@ mod recurrent;
 mod select;
 
 pub use attention::{AttentionOptions, attention, rope, rope_frequencies, rope_interleaved};
+pub use joined::{
+    NewHeads, add_gated, add_rms_norm, gated_delta_rates, gated_rms_norm, store_heads,
+    top_k_softmax,
+};
 pub use linear::{grouped_linear, linear, matmul};
 pub use math::{
-    SwigluOptions, add, affine, clamp, div, exp, gelu, gelu_tanh, masked_fill, max, mean, mul,
+    SwigluOptions, add, affine, clamp, div, exp, gelu, gelu_tanh, glu, masked_fill, max, mean, mul,
     relu, sigmoid, silu, softplus, sub, sum, swiglu, swiglu_with, tanh, weighted_sum,
 };
 pub use norm::{layer_norm, rms_norm, softmax};
-pub use recurrent::{causal_conv1d, gated_delta, selective_scan};
+pub use recurrent::{causal_conv1d, causal_conv1d_silu, gated_delta, selective_scan};
 pub use select::{argmax, argsort, cat, embedding, gather, top_k};
 
 use nn_core::{DType, Error, Result};

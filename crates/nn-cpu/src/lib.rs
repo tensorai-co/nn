@@ -328,6 +328,7 @@ impl Backend for Cpu {
             Binary::Sub => &|a, b| a - b,
             Binary::Mul => &|a, b| a * b,
             Binary::Div => &|a, b| a / b,
+            Binary::Glu => &|a, b| a / (1.0 + (-b).exp()),
             Binary::Swiglu { alpha, beta, limit } => &move |a, b| {
                 let a = if a > limit { limit } else { a };
                 a / (1.0 + (-alpha * a).exp()) * (b.clamp(-limit, limit) + beta)
@@ -617,6 +618,7 @@ impl Backend for Cpu {
         weight: View<'_>,
         state: View<'_>,
         pages: Pages<'_>,
+        silu: bool,
         out: View<'_>,
     ) -> Result<()> {
         let (size, channels) = (weight.shape()[0], weight.last());
@@ -638,6 +640,9 @@ impl Backend for Cpu {
                     all[i / channels * channels + at] * weight[at]
                 });
                 *value = products.sum();
+                if silu {
+                    *value = ops::silu(*value);
+                }
             }
             state.copy_from_slice(&all[all.len() - kept..]);
         }

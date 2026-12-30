@@ -40,6 +40,11 @@ pub fn div(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     binary(Binary::Div, "div", a, b)
 }
 
+/// The GLU activation: `x * sigmoid(gate)`. Dimensions of size 1 are repeated to match.
+pub fn glu(x: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    binary(Binary::Glu, "glu", x, gate)
+}
+
 /// The SwiGLU activation: `silu(gate) * x`.
 pub fn swiglu(gate: &Tensor, x: &Tensor) -> Result<Tensor> {
     swiglu_with(gate, x, SwigluOptions::default())

@@ -40,10 +40,12 @@ then multiply groups of rows by different weights. Only that part belongs here.
 - **Layers:** `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`,
   `attention`
 - **Layers with a state of fixed size:** `gated_delta`, `selective_scan`, `causal_conv1d`
+- **Joined:** `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`,
+  `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates`
 - **Positions:** `rope`, `rope_interleaved`
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
   `sum`, `mean`, `max`, `weighted_sum`, `softmax`
-- **Activations:** `silu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,
+- **Activations:** `silu`, `glu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,
   `tanh`, `softplus`
 - **Selection:** `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat`
 - **Tensors:** `reshape`, `transpose`, `slice`, `copy_from`, `index_copy`, `cast`
@@ -127,9 +129,14 @@ order, so its results are already in the right places.
 - [ ] `attention` with heads of 512, as in Gemma 4, takes 5 times as long as with 256,
       where twice as long would be normal. The results of a thread may not fit into its
       registers, but this was not checked.
-- [ ] Merge operations that always follow each other. Each GPU call costs the CPU
-      about 3 µs, nearly all of it in NVIDIA's driver, and the GPU at least a few
-      more. One token takes hundreds of calls.
+- [x] Joined functions for operations that always follow each other. Each GPU call costs
+      the CPU about 3 µs, nearly all of it in NVIDIA's driver, and the GPU at least two
+      more. Qwen3.5-35B-A3B went from about 1,500 calls for each token to 800. A backend
+      without a joined kernel runs the single steps instead.
+- [x] Few rows: `linear` reads weights as fast as the memory allows, `attention` splits the
+      keys into parts from 64 on, and `top_k` shares each long row between blocks.
+- [ ] `top_k` with more than 4 results for one long row sorts the whole row. Since blocks
+      share the work, `top_k` itself may now be faster. Measure where to switch.
 - [ ] Load weights faster: copy them to the GPU in the background, from memory
       that the GPU can read directly.
 - [ ] Fast CPU versions. The CPU code is meant for checking results.

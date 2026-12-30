@@ -29,6 +29,9 @@ struct Mul {
 struct Div {
   NN_FN float operator()(float a, float b) const { return a / b; }
 };
+struct Glu {
+  NN_FN float operator()(float a, float b) const { return a / (1.0f + expf(-b)); }
+};
 struct Swiglu {
   float alpha, beta, limit;
   NN_FN float operator()(float a, float b) const {
@@ -77,6 +80,7 @@ NN_FN void binary_eight(const T *a, const T *b, T *out, int64 count, const Strid
   DEFINE_BINARY(sub, Sub, NAME, T)                                                    \
   DEFINE_BINARY(mul, Mul, NAME, T)                                                    \
   DEFINE_BINARY(div, Div, NAME, T)                                                    \
+  DEFINE_BINARY(glu, Glu, NAME, T)                                                    \
   NN_KERNEL nn_swiglu_##NAME(const T *a, const T *b, T *out, int64 count, Strided s,   \
                              Swiglu f) {                                              \
     binary(a, b, out, count, s, f);                                                   \

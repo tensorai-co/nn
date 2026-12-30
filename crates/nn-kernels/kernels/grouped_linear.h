@@ -1,8 +1,8 @@
 #include "gpu.h"
 
 // Each row of x is multiplied by the `each` matrices that `groups` picks for it. Without
-// `groups` there is only one matrix. `bias` has a row for each matrix, or is null. Each block computes 8 values for one row,
-// and 32 threads share the work of each.
+// `groups` there is only one matrix. `bias` has a row for each matrix, or is null. Each
+// block computes 8 values for one row, and 32 threads share the work of each.
 #define VALUES 8
 #define THREADS 32
 

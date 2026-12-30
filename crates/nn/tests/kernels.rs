@@ -4,8 +4,8 @@ mod common;
 
 use common::{Random, close, gpu};
 use nn::{
-    AttentionOptions, DType, Device, Format, KernelPolicy, Pages, Quantized, Result, Sequence,
-    Tensor,
+    AttentionOptions, DType, Device, Format, KernelPolicy, Pages, Quantized, Result, RmsNorm,
+    Sequence, Tensor,
 };
 
 type Unary = fn(&Tensor) -> Result<Tensor>;
@@ -615,8 +615,9 @@ const LENGTHS: [(usize, usize); 8] = [
 fn causal_conv1d() {
     let count = LENGTHS.iter().map(|(_, new)| new).sum();
     for dtype in FLOATS {
-        for (size, channels) in [(4, 128), (4, 100), (1, 16), (2, 3), (7, 5000)] {
-            let label = format!("{size} positions, {channels} channels");
+        let sizes = [(4, 128), (4, 100), (1, 16), (2, 3), (7, 5000)];
+        for ((size, channels), silu) in sizes.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            let label = format!("{size} positions, {channels} channels, silu {silu}");
             compare("causal_conv1d", dtype, tolerance(dtype), &label, |device| {
                 let x = random(&[count, channels + 24], dtype, 1, device)?;
                 let x = x.slice(1, 0..channels)?;
@@ -624,7 +625,8 @@ fn causal_conv1d() {
                 let slots = LENGTHS.len() + 3;
                 let state = random(&[slots, size - 1, channels], dtype, 3, device)?;
                 let pages = with_states(&LENGTHS, device)?;
-                both(&nn::causal_conv1d(&x, &weight, &state, &pages)?, &state)
+                let run = [nn::causal_conv1d, nn::causal_conv1d_silu][usize::from(silu)];
+                both(&run(&x, &weight, &state, &pages)?, &state)
             });
         }
     }
@@ -708,9 +710,17 @@ fn long_rows() {
 fn many_of_the_largest() {
     // Few come from `top_k` itself, and many from sorting. The last one does not fit
     // into one sort.
-    for (rows, size) in [(1, 300), (3, 20_000), (1, 128_256), (100, 70_000)] {
+    for (rows, size) in [
+        (1, 300),
+        (5, 512),
+        (70, 60),
+        (3, 20_000),
+        (2, 33_333),
+        (1, 128_256),
+        (100, 70_000),
+    ] {
         for count in [1, 4, 5, 49, 200, size] {
-            if count > 200 && rows == 100 {
+            if count > size || (count > 200 && rows == 100) {
                 continue;
             }
             let label = format!("{count} of {rows} x {size}");
@@ -726,6 +736,149 @@ fn many_of_the_largest() {
                 });
             }
         }
+    }
+}
+
+/// These run as one kernel if the sizes allow it, and one after the other on the CPU.
+#[test]
+fn joined() {
+    for dtype in FLOATS {
+        // Rounding between the steps adds up.
+        let limit = 4.0 * tolerance(dtype);
+        let check = |name: &str, run: &dyn Fn(&Device) -> Result<Tensor>| {
+            compare(name, dtype, limit, name, run);
+        };
+        for [rows, dim] in [[1, 8], [3, 100], [1, 128], [40, 2560], [2, 7000]] {
+            for weight_type in [dtype, DType::F32] {
+                let norm = |device: &Device| -> Result<_> {
+                    Ok(RmsNorm::new(random(&[dim], weight_type, 3, device)?, 1e-5))
+                };
+                check(&format!("add_rms_norm {rows} x {dim}"), &|device| {
+                    let a = random(&[rows, dim], dtype, 1, device)?;
+                    let b = random(&[rows, dim], dtype, 2, device)?;
+                    let (sum, out) = nn::add_rms_norm(&a, &b, &norm(device)?)?;
+                    both(&sum, &out)
+                });
+                check(&format!("gated_rms_norm {rows} x 3 x {dim}"), &|device| {
+                    let x = random(&[rows, 3, dim], dtype, 1, device)?;
+                    // The gates are next to something else.
+                    let all = random(&[rows, 3 * dim + 16], dtype, 2, device)?;
+                    let gate = all.slice(1, 16..3 * dim + 16)?.reshape([rows, 3, dim])?;
+                    nn::gated_rms_norm(&gate, &x, &norm(device)?)
+                });
+            }
+            check(&format!("add_gated {rows} x {dim}"), &|device| {
+                let x = random(&[rows, dim], dtype, 1, device)?;
+                let y = random(&[rows, dim], dtype, 2, device)?;
+                nn::add_gated(&x, &y, &random(&[rows, 1], dtype, 3, device)?)
+            });
+            check(&format!("gated_delta_rates {rows} x {dim}"), &|device| {
+                let all = random(&[rows, 2 * dim], dtype, 1, device)?;
+                let (learn, forget) = (all.slice(1, 0..dim)?, all.slice(1, dim..2 * dim)?);
+                let bias = random(&[dim], DType::F32, 2, device)?;
+                let scale = nn::affine(&random(&[dim], DType::F32, 3, device)?, 0.1, -0.5)?;
+                let (decay, rate) = nn::gated_delta_rates(&learn, &forget, &bias, &scale)?;
+                both(&decay, &rate)
+            });
+            for count in [1, 7, 8, 90] {
+                if count <= dim {
+                    check(
+                        &format!("top_k_softmax {count} of {rows} x {dim}"),
+                        &|device| {
+                            let x = random(&[rows, dim], dtype, 1, device)?;
+                            let (shares, positions) = nn::top_k_softmax(&x, count)?;
+                            both(&shares, &positions)
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// New rows for a cache, as slices of one tensor like most models have them.
+#[test]
+fn heads_for_a_cache() {
+    for dtype in FLOATS {
+        let sizes = [
+            (16, 2, 256, 64),
+            (32, 8, 128, 128),
+            (3, 3, 48, 48),
+            (4, 1, 64, 40),
+        ];
+        // Some models turn only the first values of each row.
+        for (heads, key_heads, dim, turning) in sizes {
+            // The last one needs more blocks than most kernels ever get.
+            let long = if (dtype, dim) == (DType::BF16, 48) {
+                60_000
+            } else {
+                37
+            };
+            for (length, norm_type) in [(1, None), (1, Some(DType::F32)), (long, Some(dtype))] {
+                let label = format!("{length} x {heads} heads of {dim}, norm {norm_type:?}");
+                let limit = 4.0 * tolerance(dtype);
+                compare("store_heads", dtype, limit, &label, |device| {
+                    let all = heads + 2 * key_heads;
+                    let all = random(&[1, length, all, dim], dtype, 1, device)?;
+                    let part = |start, count| -> Result<Tensor> {
+                        all.slice(2, start..start + count)?.transpose(1, 2)
+                    };
+                    let norm = |seed, dtype| -> Result<_> {
+                        Ok(RmsNorm::new(random(&[dim], dtype, seed, device)?, 1e-6))
+                    };
+                    let norms = norm_type
+                        .map(|dtype| -> Result<_> { Ok((norm(2, dtype)?, norm(3, dtype)?)) });
+                    let norms = norms.transpose()?;
+                    let numbers = |step: i32, first: i32| {
+                        let all: Vec<_> = (0..length as i32).map(|i| first + step * i).collect();
+                        Tensor::from_slice(&all, [length], device)
+                    };
+                    let room = length + 13;
+                    let cache = |seed| random(&[1, key_heads, room, dim], dtype, seed, device);
+                    let (keys, values) = (cache(4)?, cache(5)?);
+                    let new = nn::NewHeads {
+                        query: &part(0, heads)?,
+                        key: &part(heads, key_heads)?,
+                        value: &part(heads + key_heads, key_heads)?,
+                        norms: norms.as_ref().map(|(query, key)| (query, key)),
+                        positions: &numbers(1, 20)?,
+                        frequencies: &nn::rope_frequencies(turning, 1e4, device)?,
+                        slots: &numbers(-1, length as i32 + 8)?,
+                    };
+                    let query = nn::store_heads(new, &keys, &values)?;
+                    both(&both(&query, &keys)?, &values)
+                });
+            }
+        }
+    }
+}
+
+/// Few values have a kernel of their own, which must handle equal and missing ones, too.
+#[test]
+fn equal_and_missing_values() {
+    const NAN: f32 = f32::NAN;
+    let row = [2.0, NAN, 3.0, 2.0, 3.0, NAN, -1.0, 2.0, f32::NEG_INFINITY];
+    let run = |device: &Device, count| nn::top_k(&Tensor::from_slice(&row, [1, 9], device)?, count);
+    for count in [1, 2, 5, 7, 9] {
+        compare(
+            "top_k",
+            DType::F32,
+            0.0,
+            &format!("{count} of 9"),
+            |device| {
+                let (values, positions) = run(device, count)?;
+                // NaN is not equal to itself, so it becomes another number.
+                let missing = nn::sub(&values, &values)?.to_vec::<f32>()?;
+                let values = values.to_vec::<f32>()?;
+                let values = values.iter().zip(missing);
+                let values =
+                    values.map(|(&x, gap)| if gap.is_nan() && x.is_nan() { 99.0 } else { x });
+                let values: Vec<_> = values.collect();
+                let positions = positions.to_vec::<i32>()?;
+                let all: Vec<_> = positions.iter().map(|&x| x as f32).chain(values).collect();
+                Tensor::from_slice(&all, [all.len()], device)
+            },
+        );
     }
 }
 
@@ -747,6 +900,7 @@ fn everything_else() {
                 nn::mul(&x.transpose(1, 2)?, &x.transpose(1, 2)?)
             });
             check("swiglu", &|x| nn::swiglu(x, x));
+            check("glu", &|x| nn::glu(x, &x.slice(3, 0..1)?));
             check("swiglu_with", &|x| {
                 let options = nn::SwigluOptions {
                     alpha: 1.7,

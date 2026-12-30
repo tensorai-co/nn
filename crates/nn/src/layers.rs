@@ -1,4 +1,4 @@
-use crate::{Result, Tensor, Weight, embedding, layer_norm, linear, rms_norm};
+use crate::{Error, Result, Tensor, Weight, embedding, layer_norm, linear, rms_norm};
 
 /// A linear layer: a weight and an optional bias.
 #[derive(Debug, Clone)]
@@ -38,6 +38,16 @@ impl RmsNorm {
     /// Calls [`rms_norm`].
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         rms_norm(x, Some(&self.weight), self.eps)
+    }
+
+    /// The weight and the small number, for rows of this size.
+    pub(crate) fn parts(&self, dim: usize) -> Result<(&Tensor, f32)> {
+        let shape = self.weight.shape();
+        if shape != [dim] || !self.weight.dtype().is_float() {
+            let message = format!("weight is {shape:?}, expected [{dim}]");
+            return Err(Error::Shape(message));
+        }
+        Ok((&self.weight, self.eps))
     }
 }
 

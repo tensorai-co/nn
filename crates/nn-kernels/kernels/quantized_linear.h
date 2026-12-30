@@ -6,6 +6,66 @@
 #define VALUES 8
 #define THREADS 32
 
+// Whether `dot_wide` can read a weight.
+template <int FORMAT>
+NN_FN bool is_wide(const Codes &weight) {
+  const int columns = weight.block_columns, step = THREADS * 16;
+  if (weight.zeros) return false;
+  if (Code<FORMAT>::BITS == 4) return weight.dim % 32 == 0 && columns == 32;
+  return weight.dim % 64 == 0 && (columns >= weight.dim || (columns % 16 == 0 && step % columns == 0));
+}
+
+// What one thread adds to the product of a row of x with a row of an 8-bit weight. It takes
+// 16 neighbors at a time, which gets closer to the speed of the memory than 8. Then it goes
+// on with steps of the same size, so that finding the next codes and scale takes no time.
+template <int FORMAT, typename T>
+NN_FN float dot_wide(const T *x, const Codes &weight, int64 group, int row, int lane) {
+  const int step = THREADS * 16, columns = weight.block_columns;
+  const bool one_scale = columns >= weight.dim;
+  int64 at = weight.scale_row(group, row) + (one_scale ? 0 : lane * 16 / columns);
+  const int scale_step = one_scale ? 0 : step / columns;
+  const int height = weight.order == ORDER_ROWS ? 1 : min(128, weight.rows - row / 128 * 128);
+  const unsigned char *codes = weight.codes + weight.code_at<8>(group, row, lane * 16);
+  float sum = 0.0f;
+  for (int start = lane * 16; start < weight.dim; start += step) {
+    const uint4 all = *(const uint4 *)codes;
+    const unsigned words[4] = {all.x, all.y, all.z, all.w};
+    float left[2][8], added = 0.0f;
+    read_eight(x + start, left[0]);
+    read_eight(x + start + 8, left[1]);
+    #pragma unroll
+    for (int k = 0; k < 16; k++)
+      added += left[k / 8][k % 8] * Code<FORMAT>::fast_value(words[k / 4] >> (k % 4 * 8) & 255);
+    sum += added * weight.scale(at);
+    codes += (int64)step * height;
+    at += scale_step;
+  }
+  return sum;
+}
+
+// The same for 4-bit weights with a scale for every 32 columns, which are 16 bytes.
+template <int FORMAT, typename T>
+NN_FN float dot_wide_4(const T *x, const Codes &weight, int64 group, int row, int lane) {
+  const int64 scales = weight.scale_row(group, row);
+  float sum = 0.0f;
+  for (int block = lane; block < weight.dim / 32; block += THREADS) {
+    const uint4 all = *(const uint4 *)(weight.codes + weight.code_at<4>(group, row, block * 16));
+    const bool sorted = weight.order >= ORDER_SCALES;
+    const float scale = weight.scale(sorted ? weight.scale_at(group, row, block) : scales + block);
+    const unsigned words[4] = {all.x, all.y, all.z, all.w};
+    float added = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float left[8];
+      read_eight(x + block * 32 + i * 8, left);
+      #pragma unroll
+      for (int k = 0; k < 8; k++) added += left[k] * Code<FORMAT>::fast_value(words[i] >> (k * 4) & 15);
+    }
+    sum += added * scale;
+  }
+  return sum;
+}
+
 template <int FORMAT, typename T>
 NN_FN void quantized_linear(const T *x, const Codes &weight, const int *groups, T *out, int count,
                             const T *bias, int each) {
@@ -20,9 +80,13 @@ NN_FN void quantized_linear(const T *x, const Codes &weight, const int *groups, 
         weight.codes + ((int64)group * weight.rows + row) * (dim * Code<FORMAT>::BITS / 8);
     const bool aligned = dim % 8 == 0 && ((size_t)weight.codes | (size_t)x) % 16 == 0;
     const int64 scales = weight.scale_row(group, row);
+    const bool wide = aligned && is_wide<FORMAT>(weight);
+    if (wide)
+      sum = Code<FORMAT>::BITS == 4 ? dot_wide_4<FORMAT>(left, weight, group, row, lane)
+                                    : dot_wide<FORMAT>(left, weight, group, row, lane);
     int64 last = -1;
     float scale = 0.0f, zero = 0.0f;
-    for (int start = lane * 8; start < dim; start += THREADS * 8) {
+    for (int start = wide ? dim : lane * 8; start < dim; start += THREADS * 8) {
       int64 at = scales + start / weight.block_columns;
       if (weight.order != ORDER_ROWS) {
         const int byte = start * Code<FORMAT>::BITS / 8;

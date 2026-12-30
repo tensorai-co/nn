@@ -30,6 +30,27 @@ fn check_packed(name: &str, state: &Tensor) -> Result<()> {
 /// sequence for the next call.
 #[doc(alias = "depthwise")]
 pub fn causal_conv1d(x: &Tensor, weight: &Tensor, state: &Tensor, pages: &Pages) -> Result<Tensor> {
+    convolve(x, weight, state, pages, false)
+}
+
+/// The same as [`causal_conv1d`], and then [`silu`](crate::silu). Most layers with a
+/// convolution have both, and one call is faster than two.
+pub fn causal_conv1d_silu(
+    x: &Tensor,
+    weight: &Tensor,
+    state: &Tensor,
+    pages: &Pages,
+) -> Result<Tensor> {
+    convolve(x, weight, state, pages, true)
+}
+
+fn convolve(
+    x: &Tensor,
+    weight: &Tensor,
+    state: &Tensor,
+    pages: &Pages,
+    silu: bool,
+) -> Result<Tensor> {
     const NAME: &str = "causal_conv1d";
     check_float(NAME, x)?;
     for other in [weight, state] {
@@ -64,6 +85,7 @@ pub fn causal_conv1d(x: &Tensor, weight: &Tensor, state: &Tensor, pages: &Pages)
             weight.view(),
             state.view(),
             pages.view(),
+            silu,
             out.view(),
         )?;
     }

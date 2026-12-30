@@ -328,9 +328,14 @@ impl Tensor {
         self.device.backend().copy(source.view(), self.view())
     }
 
+    /// Whether a change of one may change the other.
+    pub(crate) fn shares_memory(&self, other: &Self) -> bool {
+        self.buffer.is_same(&other.buffer)
+    }
+
     /// The same values in other memory than that of `target`.
     fn apart_from(&self, target: &Self) -> Result<Self> {
-        if self.buffer.is_same(&target.buffer) {
+        if self.shares_memory(target) {
             return self.copy_to_new(self.dtype);
         }
         Ok(self.clone())

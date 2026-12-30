@@ -187,6 +187,8 @@ pub enum Binary {
     Mul,
     /// `a / b`
     Div,
+    /// `a * sigmoid(b)`
+    Glu,
     /// `a * sigmoid(alpha * a) * (b + beta)`, after limiting `a` to at most `limit`,
     /// and `b` to the range from `-limit` to `limit`
     Swiglu {
@@ -336,6 +338,90 @@ pub struct LinearAttention<'a> {
     pub pages: Pages<'a>,
 }
 
+/// Several operations that a backend may do at once, for [`Backend::joined`].
+///
+/// Only the last dimension is packed where it says so. All types are that of `x`, but
+/// weights may have another float type.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+#[allow(missing_docs)] // The fields are explained together.
+pub enum Joined<'a> {
+    /// `sum = a + b`, and `out` is `sum` after [`Norm::Rms`] with a weight. All have the
+    /// same shape.
+    AddNormalize {
+        a: View<'a>,
+        b: View<'a>,
+        weight: View<'a>,
+        eps: f32,
+        sum: View<'a>,
+        out: View<'a>,
+    },
+    /// `x` after [`Norm::Rms`] with a weight, times `silu(gate)`. The last dimensions of
+    /// `x` and `gate` are packed.
+    GatedNormalize {
+        x: View<'a>,
+        gate: View<'a>,
+        weight: View<'a>,
+        eps: f32,
+        out: View<'a>,
+    },
+    /// `x + y * sigmoid(gate)`, with one gate for each row
+    AddGated {
+        x: View<'a>,
+        y: View<'a>,
+        gate: View<'a>,
+        out: View<'a>,
+    },
+    /// `rate = sigmoid(learn)` and `decay = exp(softplus(forget + bias) * scale)`.
+    /// `learn` and `forget` are `[length, heads]` with packed rows. `bias` and `scale`
+    /// are `[heads]` and, like the results, `F32`.
+    Rates {
+        learn: View<'a>,
+        forget: View<'a>,
+        bias: View<'a>,
+        scale: View<'a>,
+        decay: View<'a>,
+        rate: View<'a>,
+    },
+    /// [`Backend::top_k`], and the softmax of these values as `F32`
+    TopShares {
+        x: View<'a>,
+        shares: View<'a>,
+        positions: View<'a>,
+    },
+    /// See [`Heads`]
+    StoreHeads(Heads<'a>),
+}
+
+/// New queries, keys and values. Queries and keys are normalized if there are weights,
+/// and turned as in [`Backend::rope`], where pairs are not neighbors.
+/// Then keys and values are copied to their slots in the cache.
+#[derive(Debug, Clone, Copy)]
+pub struct Heads<'a> {
+    /// `[1, heads, length, head_dim]`, with a packed last dimension
+    pub query: View<'a>,
+    /// The same with `key_heads`
+    pub key: View<'a>,
+    /// The same with `key_heads`
+    pub value: View<'a>,
+    /// For queries and keys, with one value for each in the last dimension
+    pub weights: Option<[View<'a>; 2]>,
+    /// The small numbers of these norms
+    pub eps: [f32; 2],
+    /// `I32`, `[length]`
+    pub positions: View<'a>,
+    /// `F32`, with one value for each pair
+    pub frequencies: View<'a>,
+    /// `I32`, `[length]`
+    pub slots: View<'a>,
+    /// The queries
+    pub out: View<'a>,
+    /// `[1, key_heads, positions, head_dim]`. This is changed.
+    pub keys: View<'a>,
+    /// `[1, key_heads, positions, head_dim]`. This is changed.
+    pub values: View<'a>,
+}
+
 /// What a device has to provide.
 ///
 /// `nn` checks every shape and type first. Unless noted, all views are packed
@@ -459,13 +545,14 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// `x` is `[length, channels]`, `weight` is `[size, channels]` with the oldest
     /// position first, and `state` is `[slots, size - 1, channels]`. It has the
     /// last rows of each sequence and is changed. All have the same type. Only the
-    /// last dimension of `x` is packed.
+    /// last dimension of `x` is packed. With `silu`, that is applied to the result.
     fn causal_conv1d(
         &self,
         x: View<'_>,
         weight: View<'_>,
         state: View<'_>,
         pages: Pages<'_>,
+        silu: bool,
         out: View<'_>,
     ) -> Result<()>;
     /// `out` is `[length, heads, value_dim]`.
@@ -491,4 +578,11 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// The `I32` positions that sort the last dimension. Equal values keep
     /// their order, and NaN comes last. `x` holds floats or `I32`.
     fn argsort(&self, x: View<'_>, descending: bool, out: View<'_>) -> Result<()>;
+
+    /// Does several operations at once, and returns whether it did. If not, `nn` does one
+    /// after the other.
+    fn joined(&self, operation: Joined<'_>) -> Result<bool> {
+        let _ = operation;
+        Ok(false)
+    }
 }
