@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu.h"
+#include "sequences.h"
 
 // Both have the same layout as in the backend.
 template <typename T>
@@ -18,60 +18,73 @@ struct AttentionShape {
   int heads, key_heads, length, key_length, dim, value_dim, causal, window;
   float scale;
   int page_length, page_columns, sequence_count;
+  // How a block splits the work, see `Rows`. `tile_column` is that of `sequences`.
+  int shared, tile, tile_column;
 };
 
 // The query rows that a block works on, and where their keys are. All rows are
 // from one sequence: from one batch, or with pages, from one part of the rows.
+//
+// Several query heads may share the same keys. A block can work on `s.shared` of
+// them, so that it reads their keys and values only once. It has up to `s.tile`
+// positions of the sequence, and one row of each head for each position:
+// position 0 of all heads, then position 1, and so on.
 template <bool PAGED>
 struct Rows {
-  int64 before;     // rows of other blocks in front of the first one
-  int first;        // the first one in its sequence
-  int length;       // how many rows the sequence has
-  int key_length;   // and how many keys
-  int64 key, value;  // where they start
+  int count;           // how many rows the block has
+  int length;          // how many positions of the sequence are queries
+  int key_length;      // and how many keys it has
+  int64 key, value;    // where the keys and values start
+  int batch, head;     // the first head
+  int first;           // the first position in the sequence
+  int64 before;        // the row of both, counted over all batches and heads
   const int *pages;
-  int page_length;
 
-  // Block `block` has rows of a tile that is `size` rows long. `column` tells
-  // where to find the tiles in `sequences`.
   template <typename T>
-  NN_FN Rows(const AttentionMemory<T> &m, const AttentionShape &s, int block, int blocks, int size,
-             int column) {
-    int batch = 0, head;
+  NN_FN Rows(const AttentionMemory<T> &m, const AttentionShape &s, int block, int blocks) {
+    const int groups = s.heads / s.shared;
+    int start = 0;
     if (PAGED) {
-      const int tiles = blocks / s.heads, tile = block % tiles;
-      head = block / tiles;
-      int low = 0, high = s.sequence_count - 1;  // the last sequence that starts in time
-      while (low < high) {
-        const int middle = (low + high + 1) / 2;
-        if (m.sequences[middle * 6 + column] <= tile)
-          low = middle;
-        else
-          high = middle - 1;
-      }
-      const int *sequence = m.sequences + low * 6;
-      first = (tile - sequence[column]) * size;
+      const int tiles = blocks / groups, tile = block % tiles;
+      const int index = sequence_of(m.sequences, s.sequence_count, tile, s.tile_column);
+      const int *sequence = m.sequences + index * SEQUENCE_COLUMNS;
+      batch = 0;
+      head = block / tiles * s.shared;
+      first = (tile - sequence[s.tile_column]) * s.tile;
+      start = sequence[0];
       length = sequence[1];
       key_length = sequence[2];
-      before = (int64)head * s.length + sequence[0] + first;
-      pages = m.pages + (int64)low * s.page_columns;
+      pages = m.pages + (int64)index * s.page_columns;
     } else {
-      const int tiles = (s.length + size - 1) / size;
-      head = block / tiles % s.heads;
-      batch = block / tiles / s.heads;
-      first = block % tiles * size;
+      const int tiles = (s.length + s.tile - 1) / s.tile;
+      batch = block / tiles / groups;
+      head = block / tiles % groups * s.shared;
+      first = block % tiles * s.tile;
       length = s.length;
       key_length = s.key_length;
-      before = ((int64)batch * s.heads + head) * s.length + first;
       pages = nullptr;
     }
-    page_length = s.page_length;
+    count = min(s.tile, length - first) * s.shared;
+    before = ((int64)batch * s.heads + head) * s.length + start + first;
     const int key_head = head / (s.heads / s.key_heads);
     key = batch * s.key[0] + key_head * s.key[1];
     value = batch * s.value[0] + key_head * s.value[1];
   }
 
-  // Row i of the sequence sees the keys from `low(i)` to before `high(i)`.
+  // The position of row i of the block in its sequence
+  NN_FN int position(const AttentionShape &s, int i) const { return first + i / s.shared; }
+  // Where row i is, counted over all batches and heads
+  NN_FN int64 row(const AttentionShape &s, int i) const {
+    return before + (int64)(i % s.shared) * s.length + i / s.shared;
+  }
+  // What the mask says about the keys of row i
+  template <typename T>
+  NN_FN const unsigned char *mask(const AttentionMemory<T> &m, const AttentionShape &s, int i) const {
+    return m.mask + batch * s.mask[0] + (head + i % s.shared) * s.mask[1] +
+           (int64)position(s, i) * s.key_length;
+  }
+
+  // Position i of the sequence sees the keys from `low(i)` to before `high(i)`.
   NN_FN int high(const AttentionShape &s, int i) const {
     return s.causal ? min(key_length, i + 1 + key_length - length) : key_length;
   }
@@ -79,8 +92,8 @@ struct Rows {
     return s.window ? max(0, i + 1 + key_length - length - s.window) : 0;
   }
   // Where key i of the sequence is.
-  NN_FN int64 slot(int i) const {
-    return PAGED ? (int64)pages[i / page_length] * page_length + i % page_length : i;
+  NN_FN int64 slot(const AttentionShape &s, int i) const {
+    return PAGED ? (int64)pages[i / s.page_length] * s.page_length + i % s.page_length : i;
   }
 };
 

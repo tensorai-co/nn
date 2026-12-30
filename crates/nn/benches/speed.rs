@@ -56,7 +56,7 @@ fn main() -> Result<()> {
                     } else {
                         Tensor::zeros([matrices, rows, dim], DType::BF16, device)?.into()
                     };
-                    Ok(move || nn::grouped_linear(&x, &weight, &groups))
+                    Ok(move || nn::grouped_linear(&x, &weight, None, &groups))
                 })?;
             }
         }
@@ -114,7 +114,7 @@ fn main() -> Result<()> {
             let k = Tensor::zeros([count, 16, 128], DType::BF16, device)?;
             let v = Tensor::zeros([count, 32, 128], DType::BF16, device)?;
             let rate = Tensor::zeros([count, 32], DType::F32, device)?;
-            let state = Tensor::zeros([sequences, 32, 128, 128], DType::F32, device)?;
+            let state = Tensor::zeros([sequences, 32, 128, 128], DType::F16, device)?;
             let pages = pages.clone();
             Ok(move || nn::gated_delta(&k, &k, &v, &rate, &rate, &state, &pages))
         })?;

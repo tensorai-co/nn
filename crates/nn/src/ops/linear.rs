@@ -38,17 +38,28 @@ pub fn linear(x: &Tensor, weight: impl Into<Weight>, bias: Option<&Tensor>) -> R
     Ok(out)
 }
 
-/// Multiplies each row of `x` by the transpose of the matrix that `groups`
-/// picks for it.
+/// Multiplies each row of `x` by the transpose of the matrices that `groups`
+/// picks for it, and adds a bias.
 ///
-/// `x` is `[count, in]`, `weight` is `[number of matrices, out, in]`, and
-/// `groups` is `I32` and `[count]`. The result is `[count, out]`. The rows can
-/// be in any order. This runs all experts of a mixture of experts at once.
+/// `x` is `[count, in]`, and `weight` is `[number of matrices, out, in]`. `bias` is
+/// `[number of matrices, out]`, with the type of `x`. `groups` is `I32`, with one
+/// of these shapes:
+///
+/// - `[count]`: one matrix for each row. The result is `[count, out]`.
+/// - `[count, each]`: several for each row. The result is `[count, each, out]`.
+///
+/// The rows can be in any order. This runs all experts of a mixture of experts at
+/// once, and [`weighted_sum`](crate::weighted_sum) adds up what they give.
 ///
 /// A group that does not exist is handled as in [`embedding`](crate::embedding).
 #[doc(alias = "mixture_of_experts")]
 #[doc(alias = "moe")]
-pub fn grouped_linear(x: &Tensor, weight: impl Into<Weight>, groups: &Tensor) -> Result<Tensor> {
+pub fn grouped_linear(
+    x: &Tensor,
+    weight: impl Into<Weight>,
+    bias: Option<&Tensor>,
+    groups: &Tensor,
+) -> Result<Tensor> {
     check_float("grouped_linear", x)?;
     check_dtype("grouped_linear", groups, DType::I32)?;
     let weight = weight.into().prepare("grouped_linear", x)?;
@@ -60,7 +71,8 @@ pub fn grouped_linear(x: &Tensor, weight: impl Into<Weight>, groups: &Tensor) ->
             weight.shape()
         ));
     };
-    if size != dim || dim == 0 || matrices == 0 || groups.shape() != [count] {
+    let fits = matches!(groups.shape(), &[size] | &[size, _] if size == count);
+    if size != dim || dim == 0 || matrices == 0 || !fits {
         return shape_error(format!(
             "x is {:?}, weight is {:?} and groups are {:?}",
             x.shape(),
@@ -68,13 +80,24 @@ pub fn grouped_linear(x: &Tensor, weight: impl Into<Weight>, groups: &Tensor) ->
             groups.shape()
         ));
     }
+    if let Some(bias) = bias {
+        check_dtype("grouped_linear", bias, x.dtype())?;
+        x.check_device(bias)?;
+        if bias.shape() != [matrices, rows] {
+            let expected = [matrices, rows];
+            return shape_error(format!("bias is {:?}, expected {expected:?}", bias.shape()));
+        }
+    }
     let (x, groups) = (x.contiguous()?, groups.contiguous()?);
-    let out = Tensor::uninitialized(vec![count, rows], x.dtype(), x.device())?;
+    let bias = bias.map(Tensor::contiguous).transpose()?;
+    let shape = [groups.shape(), &[rows]].concat();
+    let out = Tensor::uninitialized(shape, x.dtype(), x.device())?;
     if !out.is_empty() {
         x.device().backend().grouped_linear(
             x.device().policy(),
             x.view(),
             weight.view(),
+            bias.as_ref().map(Tensor::view),
             groups.view(),
             out.view(),
         )?;
@@ -121,5 +144,5 @@ pub fn matmul(a: &Tensor, b: &Tensor) -> Result<Tensor> {
         a.reshape([count * n, *k])?,
         flipped.reshape([count, *m, *k])?,
     );
-    grouped_linear(&a, &b, &groups)?.reshape(shape)
+    grouped_linear(&a, &b, None, &groups)?.reshape(shape)
 }

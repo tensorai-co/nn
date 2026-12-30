@@ -104,6 +104,7 @@ pub struct Quantized {
     block: [usize; 2],
     multiplier: f32,
     shape: Vec<usize>,
+    order: u32,
 }
 
 impl Quantized {
@@ -148,6 +149,7 @@ impl Quantized {
             block,
             multiplier: 1.0,
             shape,
+            order: 0,
         };
         quantized.check_scales("scales", &scales)?;
         Ok(quantized)
@@ -156,6 +158,10 @@ impl Quantized {
     /// Adds the codes that stand for 0. `zeros` is `I8` or `U8`, with one value
     /// for each scale.
     pub fn with_zeros(mut self, zeros: Tensor) -> Result<Self> {
+        if self.order != 0 {
+            let message = "add zeros to a weight before `prepare`, not after it";
+            return Err(Error::Shape(message.into()));
+        }
         let known = matches!(zeros.dtype(), DType::I8 | DType::U8);
         check("zeros", &zeros, known)?;
         self.codes.check_device(&zeros)?;
@@ -169,6 +175,24 @@ impl Quantized {
     pub fn with_multiplier(mut self, multiplier: f32) -> Self {
         self.multiplier = multiplier;
         self
+    }
+
+    /// Stores the weight in the order that its device reads fastest, if that is
+    /// not the usual one. The values stay the same. This takes a copy, so do it
+    /// once, after loading a weight.
+    pub fn prepare(mut self) -> Result<Self> {
+        if self.order != 0 || self.codes.is_empty() || self.zeros.is_some() {
+            return Ok(self);
+        }
+        let device = self.codes.device();
+        let like = |x: &Tensor| Tensor::uninitialized(x.shape().to_vec(), x.dtype(), device);
+        let (codes, scales) = (like(&self.codes)?, like(&self.scales)?);
+        let backend = device.backend();
+        match backend.prepare(self.view(), codes.view(), scales.view())? {
+            0 => {}
+            order => (self.codes, self.scales, self.order) = (codes, scales, order),
+        }
+        Ok(self)
     }
 
     /// The shape of the values.
@@ -219,6 +243,7 @@ impl Quantized {
                 scales: self.scales.view(),
                 zeros: self.zeros.as_ref().map(Tensor::view),
                 multiplier: self.multiplier,
+                order: self.order,
             }),
         }
     }

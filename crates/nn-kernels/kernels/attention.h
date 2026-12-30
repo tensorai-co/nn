@@ -10,14 +10,10 @@
 template <bool PAGED, typename T>
 NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
   __shared__ float shared[THREADS], weights[THREADS], q[LARGEST];
-  const Rows<PAGED> rows(m, s, blockIdx.x, gridDim.x, 1, 0);
+  const Rows<PAGED> rows(m, s, blockIdx.x, gridDim.x);
   const T *query = m.query + rows.before * s.dim, *key = m.key + rows.key;
   const T *value = m.value + rows.value;
-  const unsigned char *mask = m.mask;
-  if (mask) {
-    const int64 block = rows.before / s.length;
-    mask += block / s.heads * s.mask[0] + block % s.heads * s.mask[1] + (int64)rows.first * s.key_length;
-  }
+  const unsigned char *mask = m.mask ? rows.mask(m, s, 0) : nullptr;
   const int me = threadIdx.x, end = rows.high(s, rows.first);
 
   for (int i = me; i < s.dim; i += THREADS) q[i] = to_float(query[i]);
@@ -28,7 +24,7 @@ NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
   for (int start = rows.low(s, rows.first); start < end; start += THREADS) {
     const int j = start + me;
     const bool visible = j < end && (!mask || mask[j]);
-    const int64 slot = visible ? rows.slot(j) : 0;
+    const int64 slot = visible ? rows.slot(s, j) : 0;
     float score = -INFINITY;
     if (visible) {
       score = 0.0f;
@@ -46,7 +42,7 @@ NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
     const int group = min(THREADS, end - start);
     float added[LARGEST / THREADS] = {};
     for (int i = 0; i < group; i++) {
-      const T *from = value + rows.slot(start + i) * s.value[2];
+      const T *from = value + rows.slot(s, start + i) * s.value[2];
       for (int d = me, n = 0; d < s.value_dim; d += THREADS, n++)
         added[n] += weights[i] * to_float(from[d]);
     }

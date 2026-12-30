@@ -67,7 +67,7 @@ fn math_matches_pytorch() {
             ("cat", nn::cat(&[&sx, &sy], 0)),
             (
                 "grouped_linear",
-                nn::grouped_linear(&get("ga"), get("gw"), &ints("gg")),
+                nn::grouped_linear(&get("ga"), get("gw"), None, &ints("gg")),
             ),
             ("argsort", nn::argsort(&ties, false)),
             ("argsort_descending", nn::argsort(&ties, true)),

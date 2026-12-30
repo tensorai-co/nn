@@ -30,21 +30,27 @@ struct Div {
   NN_FN float operator()(float a, float b) const { return a / b; }
 };
 struct Swiglu {
-  NN_FN float operator()(float a, float b) const { return a / (1.0f + expf(-a)) * b; }
+  float alpha, beta, limit;
+  NN_FN float operator()(float a, float b) const {
+    // These comparisons keep NaN.
+    a = a > limit ? limit : a;
+    b = b > limit ? limit : b < -limit ? -limit : b;
+    return a / (1.0f + expf(-alpha * a)) * (b + beta);
+  }
 };
 
 template <typename F, typename T>
-NN_FN void binary(const T *a, const T *b, T *out, int64 count, const Strided &s) {
+NN_FN void binary(const T *a, const T *b, T *out, int64 count, const Strided &s, F f = F()) {
   for (int64 i = first_item(); i < count; i += item_step()) {
     int64 at_a, at_b;
     locate(s, i, at_a, at_b);
-    out[i] = from_float<T>(F()(to_float(a[at_a]), to_float(b[at_b])));
+    out[i] = from_float<T>(f(to_float(a[at_a]), to_float(b[at_b])));
   }
 }
 
 // Here `count` and `s` count groups of 8 neighbors.
 template <typename F, typename T>
-NN_FN void binary_eight(const T *a, const T *b, T *out, int64 count, const Strided &s) {
+NN_FN void binary_eight(const T *a, const T *b, T *out, int64 count, const Strided &s, F f = F()) {
   for (int64 i = first_item(); i < count; i += item_step()) {
     int64 at_a, at_b;
     locate(s, i, at_a, at_b);
@@ -52,7 +58,7 @@ NN_FN void binary_eight(const T *a, const T *b, T *out, int64 count, const Strid
     read_eight(a + at_a * 8, x);
     read_eight(b + at_b * 8, y);
 #pragma unroll
-    for (int k = 0; k < 8; k++) x[k] = F()(x[k], y[k]);
+    for (int k = 0; k < 8; k++) x[k] = f(x[k], y[k]);
     write_eight(out + i * 8, x);
   }
 }
@@ -71,7 +77,14 @@ NN_FN void binary_eight(const T *a, const T *b, T *out, int64 count, const Strid
   DEFINE_BINARY(sub, Sub, NAME, T)                                                    \
   DEFINE_BINARY(mul, Mul, NAME, T)                                                    \
   DEFINE_BINARY(div, Div, NAME, T)                                                    \
-  DEFINE_BINARY(swiglu, Swiglu, NAME, T)                                              \
+  NN_KERNEL nn_swiglu_##NAME(const T *a, const T *b, T *out, int64 count, Strided s,   \
+                             Swiglu f) {                                              \
+    binary(a, b, out, count, s, f);                                                   \
+  }                                                                                   \
+  NN_KERNEL nn_swiglu_eight_##NAME(const T *a, const T *b, T *out, int64 count,        \
+                                   Strided s, Swiglu f) {                             \
+    binary_eight(a, b, out, count, s, f);                                             \
+  }                                                                                   \
   NN_KERNEL nn_unary_##NAME(const T *x, T *out, int64 count, int operation, float p,   \
                             float q) {                                                \
     for (int64 i = first_item(); i < count; i += item_step())                          \

@@ -42,7 +42,39 @@ pub fn div(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 
 /// The SwiGLU activation: `silu(gate) * x`.
 pub fn swiglu(gate: &Tensor, x: &Tensor) -> Result<Tensor> {
-    binary(Binary::Swiglu, "swiglu", gate, x)
+    swiglu_with(gate, x, SwigluOptions::default())
+}
+
+/// The numbers in [`swiglu_with`]. The default is [`swiglu`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwigluOptions {
+    /// Multiplies the gate inside of the sigmoid.
+    pub alpha: f32,
+    /// Is added to `x`.
+    pub beta: f32,
+    /// Limits the gate to at most this value, and `x` to the range from `-limit` to
+    /// `limit`, before everything else.
+    pub limit: f32,
+}
+
+impl Default for SwigluOptions {
+    fn default() -> Self {
+        Self {
+            alpha: 1.0,
+            beta: 0.0,
+            limit: f32::INFINITY,
+        }
+    }
+}
+
+/// A SwiGLU activation with other numbers, as in gpt-oss:
+/// `gate * sigmoid(alpha * gate) * (x + beta)`.
+pub fn swiglu_with(gate: &Tensor, x: &Tensor, options: SwigluOptions) -> Result<Tensor> {
+    let SwigluOptions { alpha, beta, limit } = options;
+    if limit.is_nan() || limit < 0.0 {
+        return shape_error(format!("cannot limit values to {limit}"));
+    }
+    binary(Binary::Swiglu { alpha, beta, limit }, "swiglu", gate, x)
 }
 
 fn unary(operation: Unary, name: &'static str, x: &Tensor) -> Result<Tensor> {
@@ -137,6 +169,33 @@ fn reduce(operation: Reduce, name: &'static str, x: &Tensor, dim: usize) -> Resu
 /// The sum over one dimension, which is removed.
 pub fn sum(x: &Tensor, dim: usize) -> Result<Tensor> {
     reduce(Reduce::Sum, "sum", x, dim)
+}
+
+/// Adds up `each` rows, each multiplied by its own weight.
+///
+/// `x` is `[count, each, dim]`, and `weights` is `F32` and `[count, each]`. The result is
+/// `[count, dim]`, with the type of `x`.
+pub fn weighted_sum(x: &Tensor, weights: &Tensor) -> Result<Tensor> {
+    check_float("weighted_sum", x)?;
+    check_dtype("weighted_sum", weights, DType::F32)?;
+    x.check_device(weights)?;
+    let &[count, each, dim] = x.shape() else {
+        let message = format!("x is {:?}, expected [count, each, dim]", x.shape());
+        return shape_error(message);
+    };
+    if weights.shape() != [count, each] || each == 0 {
+        let expected = [count, each.max(1)];
+        let message = format!("weights are {:?}, expected {expected:?}", weights.shape());
+        return shape_error(message);
+    }
+    let (x, weights) = (x.contiguous()?, weights.contiguous()?);
+    let out = Tensor::uninitialized(vec![count, dim], x.dtype(), x.device())?;
+    if !out.is_empty() {
+        x.device()
+            .backend()
+            .weighted_sum(x.view(), weights.view(), out.view())?;
+    }
+    Ok(out)
 }
 
 /// The mean over one dimension, which is removed.

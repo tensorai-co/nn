@@ -135,6 +135,9 @@ fn main() -> nn::Result<()> {
 A scale can belong to a row, a group of columns or a block. Only weights are
 quantized. Inputs and results stay in `F32`, `F16` or `BF16`.
 
+Call `Quantized::prepare` once after loading. It puts the values into the order that the
+GPU reads fastest, without taking more memory. The results stay the same.
+
 ## Operations
 
 | Group | Functions |
@@ -142,9 +145,9 @@ quantized. Inputs and results stay in `F32`, `F16` or `BF16`.
 | Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `attention` |
 | Layers with a state | `gated_delta`, `selective_scan`, `causal_conv1d` |
 | Positions | `rope`, `rope_interleaved`, `rope_frequencies` |
-| Activations | `silu`, `swiglu`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax` |
+| Activations | `silu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax` |
 | Math | `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul` |
-| Over a dimension | `sum`, `mean`, `max` |
+| Over a dimension | `sum`, `mean`, `max`, `weighted_sum` |
 | Selection | `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat` |
 
 `grouped_linear` multiplies each row by its own choice of several weights. A
@@ -164,6 +167,7 @@ A kernel is one way to run an operation. Five operations have several:
 |---|---|---|
 | `linear` | `cublaslt` | NVIDIA GPUs, if NVIDIA's cuBLAS library is installed |
 | `linear` | `tensor_core` | `F16` and `BF16` on Ampere GPUs and later |
+| `linear`, `grouped_linear` | `direct` | Quantized weights, with `F16` and `BF16` on Ampere GPUs and later |
 | `linear` | `portable` | Every GPU |
 | `grouped_linear` | `tensor_core` | `F16` and `BF16` on Ampere GPUs and later |
 | `grouped_linear` | `portable` | Every GPU |

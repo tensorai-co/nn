@@ -18,8 +18,7 @@ Where work stopped on 2026-12-28:
    longer. Before, it could use 8-bit weights that had not arrived yet when the GPU was
    busy. `quantized_weights_on_a_busy_gpu` checks this.
 3. **Sparse attention** for Qwen4, the first item of stage 2.
-4. The two newest items under [speed](#speed): `linear` with FP8 and few rows, and
-   `gated_delta` for one long sequence.
+4. `gated_delta` for one long sequence, under [speed](#speed).
 
 ## What belongs in nn
 
@@ -43,8 +42,8 @@ then multiply groups of rows by different weights. Only that part belongs here.
 - **Layers with a state of fixed size:** `gated_delta`, `selective_scan`, `causal_conv1d`
 - **Positions:** `rope`, `rope_interleaved`
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
-  `sum`, `mean`, `max`, `softmax`
-- **Activations:** `silu`, `swiglu`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,
+  `sum`, `mean`, `max`, `weighted_sum`, `softmax`
+- **Activations:** `silu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,
   `tanh`, `softplus`
 - **Selection:** `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat`
 - **Tensors:** `reshape`, `transpose`, `slice`, `copy_from`, `index_copy`, `cast`
@@ -101,24 +100,22 @@ order, so its results are already in the right places.
 
 ## Speed
 
-- [ ] `grouped_linear` with a few rows for each matrix. This is the usual case when
-      a server writes text. With 4-bit weights it takes about twice as long as
-      reading the weights from memory. Copying 128 neighboring bytes of a row at a
-      time instead of 64, and applying the scales after the product, did not help.
-- [ ] `grouped_linear` with an optional bias, as `linear` has. gpt-oss needs two
-      more calls for each product without it.
+- [x] `grouped_linear` and `linear` with quantized weights and few rows, the usual case
+      when a server writes text. The kernel `direct` multiplies straight from the codes.
+- [x] `grouped_linear` with an optional bias, as `linear` has.
 - [ ] A real FP8 matrix product. Today FP8 weights become `BF16` first. Ada and
       later can multiply FP8 directly, but then the inputs must be FP8 too, which
       changes the results a little.
 - [ ] `linear` with quantized weights needs memory for the unpacked weight while
       it runs, if cuBLASLt is used. `tensor_core` does not, but is slower.
-- [ ] `linear` with FP8 weights and up to about 128 rows, as when a server writes text.
-      Unpacking takes most of the time then: 0.13 ms for 4096 x 4096 on an RTX A6000,
-      where reading the codes would take 0.02. `tensor_core` has too few blocks to keep
-      the GPU busy with so few rows.
 - [ ] `gated_delta` for one long sequence. Each token waits for the one before it, so
       4096 tokens take 4.3 ms on an RTX A6000. Working on blocks of tokens would turn
       most of it into matrix products.
+- [x] `gated_delta` with one new token for each of many sequences. Nearly all the time goes
+      into reading and writing the tables, so they can now be `F16`. Two things did not
+      help: `BF16` tables, which make later tokens clearly worse, and writing the tables
+      only every 8 tokens. That is exact, but repeating the tokens in between took about
+      as much time as it saved.
 - [ ] `grouped_linear` with `BF16` weights and many rows is about 10% slower than
       sorting and `bmm` in PyTorch. Few rows are faster.
 - [ ] `gelu` on large tensors takes twice as long as in PyTorch.

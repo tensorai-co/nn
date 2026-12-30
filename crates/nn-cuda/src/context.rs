@@ -424,8 +424,8 @@ impl Block {
     }
 }
 
-/// One kernel argument, stored in place. The largest one is `Strided`.
-pub struct Arg(MaybeUninit<[u64; 18]>);
+/// One kernel argument, stored in place. The largest one is `AttentionShape`.
+pub struct Arg(MaybeUninit<[u64; 20]>);
 
 impl<T: Copy> From<T> for Arg {
     fn from(value: T) -> Self {

@@ -176,7 +176,7 @@ pub enum Norm {
 }
 
 /// An operation on two tensors, value by value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Binary {
     /// `a + b`
@@ -187,8 +187,16 @@ pub enum Binary {
     Mul,
     /// `a / b`
     Div,
-    /// `silu(a) * b`
-    Swiglu,
+    /// `a * sigmoid(alpha * a) * (b + beta)`, after limiting `a` to at most `limit`,
+    /// and `b` to the range from `-limit` to `limit`
+    Swiglu {
+        /// See above
+        alpha: f32,
+        /// See above
+        beta: f32,
+        /// See above
+        limit: f32,
+    },
 }
 
 /// How the codes of a quantized weight are stored.
@@ -235,6 +243,9 @@ pub struct Quantization<'a> {
     pub zeros: Option<View<'a>>,
     /// One more factor for the whole weight
     pub multiplier: f32,
+    /// The order of the codes and scales. 0 is the usual one, and others are what
+    /// [`Backend::prepare`] returned.
+    pub order: u32,
 }
 
 /// A weight of [`Backend::linear`] or [`Backend::grouped_linear`].
@@ -255,13 +266,13 @@ pub struct Pages<'a> {
     /// `I32`, `[sequences, most pages]`: the pages of each sequence in order.
     /// Page `p` holds the keys from `p * page_length` on.
     pub table: View<'a>,
-    /// `I32`, `[sequences, 6]`: the first query row of each sequence, how many
-    /// query rows it has, how many keys it has, its first tile if the rows of
-    /// each sequence are split into tiles of 64 and of 128, and the slot of its
-    /// state
+    /// `I32`, `[sequences, 11]`: the first query row of each sequence, how many
+    /// query rows it has, how many keys it has, and the slot of its state. Then
+    /// its first tile if the rows of each sequence are split into tiles of 2, 4,
+    /// and so on up to 128
     pub sequences: View<'a>,
-    /// How many tiles of 64 and of 128 rows there are
-    pub tiles: [usize; 2],
+    /// How many tiles of 1, 2, 4, and so on up to 128 rows there are
+    pub tiles: [usize; 8],
     /// The most keys that a sequence has
     pub longest: usize,
 }
@@ -319,7 +330,7 @@ pub struct LinearAttention<'a> {
     pub decay: View<'a>,
     /// `F32`, `[length, heads]`
     pub rate: View<'a>,
-    /// `F32`, `[slots, heads, key_dim, value_dim]`. This is changed.
+    /// `F32` or `F16`, `[slots, heads, key_dim, value_dim]`. This is changed.
     pub state: View<'a>,
     /// Which rows belong to which sequence. The pages are not used.
     pub pages: Pages<'a>,
@@ -370,6 +381,9 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn unary(&self, operation: Unary, x: View<'_>, out: View<'_>) -> Result<()>;
     /// `x` may have any strides. `out` has its shape without `dim`.
     fn reduce(&self, operation: Reduce, x: View<'_>, dim: usize, out: View<'_>) -> Result<()>;
+    /// `x` is `[count, each, dim]`, `weights` is `F32` and `[count, each]`, and `out` is
+    /// `[count, dim]`: the sum of `each` rows of `x` times their weights.
+    fn weighted_sum(&self, x: View<'_>, weights: View<'_>, out: View<'_>) -> Result<()>;
     /// Puts `value` where the `Bool` `mask` is true. `x` and `mask` have the
     /// shape of `out` and may have any strides.
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f32, out: View<'_>) -> Result<()>;
@@ -392,6 +406,14 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// Values picked along the last dimension by the `I32` `indices`. All
     /// other dimensions match.
     fn gather(&self, x: View<'_>, indices: View<'_>, out: View<'_>) -> Result<()>;
+    /// Copies the codes and scales of a quantized weight in the order that the
+    /// backend reads fastest. The sizes stay the same. Returns a number for this
+    /// order, which only means something to this backend. It is 0, and nothing is
+    /// copied, if the usual order is the best one for this weight.
+    fn prepare(&self, weight: Weight<'_>, codes: View<'_>, scales: View<'_>) -> Result<u32> {
+        let _ = (weight, codes, scales);
+        Ok(0)
+    }
     /// The values of a quantized weight.
     fn dequantize(&self, weight: Weight<'_>, out: View<'_>) -> Result<()>;
     /// `x` is `[.., in]`, `weight` is `[out, in]` and `bias` is `[out]`. All
@@ -404,15 +426,17 @@ pub trait Backend: Send + Sync + fmt::Debug {
         bias: Option<View<'_>>,
         out: View<'_>,
     ) -> Result<()>;
-    /// Row `i` of `x` times the transpose of `weight[groups[i]]`.
+    /// Row `i` of `out` is row `i / each` of `x`, times the transpose of
+    /// `weight[groups[i]]`, plus `bias[groups[i]]`.
     ///
-    /// `x` is `[count, in]`, `weight` is `[number of groups, out, in]`, and
-    /// `groups` is `I32` and `[count]`.
+    /// `x` is `[count, in]`, `weight` is `[number of groups, out, in]`, `bias` is
+    /// `[number of groups, out]`, and `groups` is `I32` and has `count * each` values.
     fn grouped_linear(
         &self,
         policy: KernelPolicy,
         x: View<'_>,
         weight: Weight<'_>,
+        bias: Option<View<'_>>,
         groups: View<'_>,
         out: View<'_>,
     ) -> Result<()>;

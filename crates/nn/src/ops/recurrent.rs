@@ -89,8 +89,9 @@ pub fn causal_conv1d(x: &Tensor, weight: &Tensor, state: &Tensor, pages: &Pages)
 /// the shape of `value`. The rows are the new positions of all sequences, as
 /// described by `pages`.
 ///
-/// `state` has the tables and is changed. It is `F32` and
-/// `[slots, heads, key_dim, value_dim]`.
+/// `state` has the tables and is changed. It is `[slots, heads, key_dim, value_dim]`, and
+/// either `F32` or `F16`. Reading and writing it takes most of the time in calls with few
+/// positions, and `F16` is half the size. It rounds the tables after each call.
 #[doc(alias = "linear_attention")]
 #[doc(alias = "gated_delta_net")]
 pub fn gated_delta(
@@ -150,11 +151,14 @@ fn linear_attention(
         (value, query.dtype()),
         (decay, DType::F32),
         (rate, DType::F32),
-        (state, DType::F32),
     ] {
         check_dtype(name, other, dtype)?;
         query.check_device(other)?;
     }
+    if state.dtype() != DType::F16 {
+        check_dtype(name, state, DType::F32)?;
+    }
+    query.check_device(state)?;
     query.check_device(pages.positions())?;
     let slots = match (key.shape(), value.shape(), state.shape()) {
         (&[length, key_heads, dim], &[rows, heads, value_dim], &[slots, ref table @ ..])

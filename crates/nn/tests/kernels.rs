@@ -180,6 +180,7 @@ fn quantized_weights() {
         (U4, [1, 32], DType::F16),
         (F4E2M1, [1, 16], DType::F8E4M3),
         (F4E2M1, [1, 32], DType::BF16),
+        (I4, [1, 32], DType::F16),
     ];
     // rows of x, groups, out, in
     let sizes = [
@@ -189,6 +190,8 @@ fn quantized_weights() {
         [70, 1, 200, 256],
         [300, 3, 130, 416],
         [1, 1, 1000, 1024],
+        [20, 5, 300, 704],
+        [90, 2, 129, 96],
     ];
     let mut ran = Vec::new();
     for dtype in FLOATS {
@@ -210,13 +213,49 @@ fn quantized_weights() {
                     let weight = quantized(format, &shape, block, scale_type, device)?;
                     let picks: Vec<i32> = (0..count).map(|i| (i * 7 % groups) as i32).collect();
                     let picks = Tensor::from_slice(&picks, [count], device)?;
-                    nn::grouped_linear(&random(&[count, dim], dtype, 1, device)?, &weight, &picks)
+                    nn::grouped_linear(
+                        &random(&[count, dim], dtype, 1, device)?,
+                        &weight,
+                        None,
+                        &picks,
+                    )
+                });
+                compare("grouped_linear", dtype, limit, &label, |device| {
+                    let shape = [groups, rows, dim];
+                    let weight = quantized(format, &shape, block, scale_type, device)?.prepare()?;
+                    let bias = random(&[groups, rows], dtype, 3, device)?;
+                    let x = random(&[count, dim], dtype, 1, device)?;
+                    nn::grouped_linear(
+                        &x,
+                        &weight,
+                        Some(&bias),
+                        &picks([count, 3], groups, device)?,
+                    )
+                });
+                // The order of a prepared weight must not change the values.
+                compare("grouped_linear", dtype, limit, &label, |device| {
+                    let shape = [groups, rows, dim];
+                    let weight = quantized(format, &shape, block, scale_type, device)?.prepare()?;
+                    let picks: Vec<i32> = (0..count).map(|i| (i * 7 % groups) as i32).collect();
+                    let picks = Tensor::from_slice(&picks, [count], device)?;
+                    nn::grouped_linear(
+                        &random(&[count, dim], dtype, 1, device)?,
+                        &weight,
+                        None,
+                        &picks,
+                    )
+                });
+                compare("dequantize", dtype, tolerance(dtype), &label, |device| {
+                    let shape = [groups, rows, dim];
+                    let weight = quantized(format, &shape, block, scale_type, device)?;
+                    weight.prepare()?.dequantize(dtype)
                 });
             }
         }
     }
     if gpu().is_some() {
         assert!(ran.contains(&KernelPolicy::Named("tensor_core")));
+        assert!(ran.contains(&KernelPolicy::Named("direct")));
     }
 }
 
@@ -235,16 +274,16 @@ fn quantized_weights_on_a_busy_gpu() {
             let picks: Vec<i32> = (0..count).map(|i| (i * 7 % groups) as i32).collect();
             let picks = Tensor::from_slice(&picks, [count], &device)?;
             let x = random(&[count, dim], DType::BF16, 1, &device)?;
-            let y = nn::grouped_linear(&x, &weight, &picks)?;
+            let y = nn::grouped_linear(&x, &weight, None, &picks)?;
             y.cast(DType::F32)?.to_vec()
         };
         let expected = run(KernelPolicy::Portable).unwrap();
         let largest = expected.iter().fold(0.0f32, |most, x| most.max(x.abs()));
-        for _ in 0..3 {
-            let got = run(KernelPolicy::Named("tensor_core")).unwrap();
+        for kernel in ["tensor_core", "direct"].repeat(3) {
+            let got = run(KernelPolicy::Named(kernel)).unwrap();
             let errors = got.iter().zip(&expected).map(|(a, b)| (a - b).abs());
             let error = errors.fold(0.0, f32::max) / largest;
-            assert!(error < 0.01, "{format:?}: {error}");
+            assert!(error < 0.01, "{format:?} {kernel}: {error}");
         }
     }
 }
@@ -285,14 +324,21 @@ fn attention() {
         [1, 4, 2, 1, 2049, 128],
         [2, 2, 1, 3, 1500, 64],
         [1, 2, 2, 130, 1000, 256],
+        // Many heads for each key head, which some kernels compute together.
+        [2, 12, 2, 70, 90, 128],
+        [1, 32, 1, 3, 300, 64],
+        [1, 7, 1, 2, 40, 256],
+        [1, 256, 1, 1, 20, 32],
     ];
     let mut ran = Vec::new();
     for dtype in FLOATS {
         for [batch, heads, key_heads, length, key_length, dim] in sizes {
-            for (causal, masked) in [(false, false), (true, false), (false, true), (true, true)] {
+            // With one mask for all heads, or one for each
+            let options = [(false, 0), (true, 0), (false, 1), (true, 1), (true, heads)];
+            for (causal, masks) in options {
                 let label = format!(
                     "attention {batch}x{heads}/{key_heads}x{length}/{key_length}x{dim}, \
-                     causal {causal}, mask {masked}"
+                     causal {causal}, masks {masks}"
                 );
                 ran.extend(compare(
                     "attention",
@@ -305,12 +351,12 @@ fn attention() {
                         let k = random(&kv, dtype, 2, device)?;
                         let v = random(&kv, dtype, 3, device)?;
                         let mut options = AttentionOptions::new().causal(causal);
-                        if masked {
+                        if masks > 0 {
                             let mut random = Random::new(4);
-                            let mask: Vec<bool> = (0..batch * length * key_length)
+                            let mask: Vec<bool> = (0..batch * masks * length * key_length)
                                 .map(|_| random.below(3) > 0)
                                 .collect();
-                            let shape = [batch, 1, length, key_length];
+                            let shape = [batch, masks, length, key_length];
                             options = options.mask(Tensor::from_slice(&mask, shape, device)?);
                         }
                         nn::attention(&q, &k, &v, &options)
@@ -336,6 +382,12 @@ fn attention_reads_part_of_a_cache() {
             });
         }
     }
+}
+
+/// Different groups for each row, as `[count, each]`.
+fn picks([count, each]: [usize; 2], groups: usize, device: &Device) -> Result<Tensor> {
+    let picks = (0..count * each).map(|i| (i * 7 % groups) as i32);
+    Tensor::from_slice(&picks.collect::<Vec<_>>(), [count, each], device)
 }
 
 #[test]
@@ -366,7 +418,25 @@ fn grouped_linear() {
                     let mut random = Random::new(3);
                     let picks: Vec<i32> = (0..count).map(|_| random.below(groups) as i32).collect();
                     let picks = Tensor::from_slice(&picks, [count], device)?;
-                    nn::grouped_linear(&x, &weight, &picks)
+                    nn::grouped_linear(&x, &weight, None, &picks)
+                },
+            ));
+        }
+        // rows of x, matrices for each, groups, out, in
+        for [count, each, groups, rows, dim] in [[1, 3, 4, 40, 24], [70, 4, 9, 130, 96]] {
+            let label = format!("grouped_linear {count}x{each}x{dim} to {groups}x{rows}");
+            let tolerance = tolerance(dtype) * (dim as f32).sqrt();
+            ran.extend(compare(
+                "grouped_linear",
+                dtype,
+                tolerance,
+                &label,
+                |device| {
+                    let x = random(&[count, dim], dtype, 1, device)?;
+                    let weight = random(&[groups, rows, dim], dtype, 2, device)?;
+                    let bias = random(&[groups, rows], dtype, 3, device)?;
+                    let picks = picks([count, each], groups, device)?;
+                    nn::grouped_linear(&x, &weight, Some(&bias), &picks)
                 },
             ));
         }
@@ -448,13 +518,13 @@ fn attention_options() {
 #[test]
 fn attention_with_pages() {
     let mut ran = Vec::new();
-    for (page_length, dim) in [
-        (16, 64),
-        (64, 128),
-        (7, 80),
-        (256, 40),
-        (128, 192),
-        (64, 512),
+    for (page_length, dim, heads) in [
+        (16, 64, 16),
+        (64, 128, 4),
+        (7, 80, 6),
+        (256, 40, 4),
+        (128, 192, 2),
+        (64, 512, 8),
     ] {
         // How many positions are cached and how many are new
         let mut random_sizes = Random::new(5);
@@ -479,7 +549,7 @@ fn attention_with_pages() {
             .collect();
         for dtype in FLOATS {
             for window in [None, Some(100)] {
-                let label = format!("pages of {page_length}, head size {dim}, {window:?}");
+                let label = format!("pages of {page_length}, {heads}/2 heads of {dim}, {window:?}");
                 ran.extend(compare(
                     "attention",
                     dtype,
@@ -493,8 +563,8 @@ fn attention_with_pages() {
                         let v = random(&shape, dtype, 2, device)?;
                         let fresh = random(&[1, new, 2, dim], dtype, 3, device)?.transpose(1, 2)?;
                         k.index_copy(2, pages.slots(), &fresh)?;
-                        let q = random(&[1, 4, new, dim], dtype, 4, device)?;
-                        let sink = random(&[4], dtype, 5, device)?;
+                        let q = random(&[1, heads, new, dim], dtype, 4, device)?;
+                        let sink = random(&[heads], dtype, 5, device)?;
                         let mut options =
                             AttentionOptions::new().causal(true).pages(pages).sink(sink);
                         options.window = window;
@@ -590,23 +660,27 @@ fn linear_attention() {
             let [heads, key_heads, dim, value_dim] = sizes;
             let label = format!("{heads} heads, {key_heads} for keys, {dim} to {value_dim}");
             let limit = tolerance(dtype);
-            ran.extend(compare(name, dtype, limit, &label, |device| {
-                // Queries, keys and values are often parts of one tensor.
-                let wide = random(&[count, key_heads, 2 * dim], dtype, 1, device)?;
-                let q = wide.slice(2, 0..dim)?;
-                let k = wide.slice(2, dim..2 * dim)?;
-                let v = random(&[count, heads, value_dim], dtype, 2, device)?;
-                let share = |seed| {
-                    let x = random(&[count, heads], DType::F32, seed, device)?;
-                    nn::sigmoid(&nn::affine(&x, 1.0, 1.0)?)
-                };
-                let slots = LENGTHS.len() + 3;
-                let state = [slots, heads, dim, value_dim];
-                let state = random(&state, DType::F32, 5, device)?;
-                let pages = with_states(&LENGTHS, device)?;
-                let y = run([&q, &k, &v, &share(3)?, &share(4)?], &state, &pages)?;
-                both(&y, &state)
-            }));
+            for state_type in [DType::F32, DType::F16] {
+                let limit = limit.max(tolerance(state_type));
+                ran.extend(compare(name, dtype, limit, &label, |device| {
+                    // Queries, keys and values are often parts of one tensor.
+                    let wide = random(&[count, key_heads, 2 * dim], dtype, 1, device)?;
+                    let q = wide.slice(2, 0..dim)?;
+                    let k = wide.slice(2, dim..2 * dim)?;
+                    let v = random(&[count, heads, value_dim], dtype, 2, device)?;
+                    let share = |seed| {
+                        let x = random(&[count, heads], DType::F32, seed, device)?;
+                        nn::sigmoid(&nn::affine(&x, 1.0, 1.0)?)
+                    };
+                    let slots = LENGTHS.len() + 3;
+                    let state = [slots, heads, dim, value_dim];
+                    let state = random(&state, state_type, 5, device)?;
+                    let pages = with_states(&LENGTHS, device)?;
+                    let inputs = [&q, &k, &v, &share(3)?, &share(4)?];
+                    let y = run(inputs, &state, &pages)?;
+                    both(&y, &state)
+                }));
+            }
         }
         check_all_ran(name, &ran);
     }
@@ -673,6 +747,19 @@ fn everything_else() {
                 nn::mul(&x.transpose(1, 2)?, &x.transpose(1, 2)?)
             });
             check("swiglu", &|x| nn::swiglu(x, x));
+            check("swiglu_with", &|x| {
+                let options = nn::SwigluOptions {
+                    alpha: 1.7,
+                    beta: 1.0,
+                    limit: 0.9,
+                };
+                nn::swiglu_with(x, &nn::affine(x, -1.5, 0.1)?, options)
+            });
+            check("weighted_sum", &|x| {
+                let [count, each] = [shape[0] * shape[1], shape[2]];
+                let weights = random(&[count, each], DType::F32, 2, x.device())?;
+                nn::weighted_sum(&x.reshape([count, each, dim])?, &weights)
+            });
             check("copy", &|x| x.transpose(1, 3)?.reshape([x.len()]));
             check("top_k values", &|x| Ok(nn::top_k(x, dim.min(20))?.0));
             check("top_k positions", &|x| Ok(nn::top_k(x, dim.min(20))?.1));

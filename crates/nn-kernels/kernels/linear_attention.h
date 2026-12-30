@@ -4,14 +4,15 @@
 // scaled to a length of 1, and the state only takes in how far it is from the value.
 // Otherwise it takes in the whole value.
 
-template <typename T>
+// `S` is the type of the state.
+template <typename T, typename S>
 struct TableMemory {
   const T *query;
   const T *key;
   const T *value;
   const float *decay;
   const float *rate;
-  float *state;
+  S *state;
   T *out;
   const int *sequences;
 };
@@ -31,16 +32,16 @@ NN_FN float sum_of_warp(float value) {
 }
 
 // Where the parts for one head of one sequence are, and for 32 columns of it.
-template <typename T>
+template <typename T, typename S>
 struct TablePlace {
   Sequence sequence;
   int head, column;
   const T *query, *key, *value;
   const float *decay, *rate;
-  float *state;
+  S *state;
   T *out;
 
-  NN_FN TablePlace(const TableMemory<T> &m, const TableShape &s, int index, int lane)
+  NN_FN TablePlace(const TableMemory<T, S> &m, const TableShape &s, int index, int lane)
       : sequence(m.sequences, index / ((s.value_dim + 31) / 32) / s.heads) {
     const int parts = (s.value_dim + 31) / 32;
     head = index / parts % s.heads;
@@ -73,11 +74,11 @@ struct TableSums {
 
 // One block of 32 threads for each 32 columns of a state. A column depends on
 // no other one, so each thread takes one, and goes through all rows.
-template <bool CORRECTS, typename T>
-NN_FN void linear_attention(const TableMemory<T> &m, const TableShape &s) {
+template <bool CORRECTS, typename T, typename S>
+NN_FN void linear_attention(const TableMemory<T, S> &m, const TableShape &s) {
   __shared__ float2 row[NN_LARGEST_KEY];  // key and query
   const int dim = s.key_dim;
-  TablePlace<T> at(m, s, blockIdx.x, threadIdx.x);
+  TablePlace<T, S> at(m, s, blockIdx.x, threadIdx.x);
   const bool is_new = at.sequence.is_new();
   const float scale = 1.0f / sqrtf(dim);
 
@@ -101,7 +102,7 @@ NN_FN void linear_attention(const TableMemory<T> &m, const TableShape &s) {
       const bool is_empty = is_new && t == 0;
       // What the state says for this key and for this query
       for (int i = 0; i < dim; i++) {
-        const float old = is_empty ? 0.0f : at.state[(int64)i * s.value_dim];
+        const float old = is_empty ? 0.0f : to_float(at.state[(int64)i * s.value_dim]);
         sums.known += row[i].x * old;
         sums.found += row[i].y * old;
       }
@@ -109,8 +110,9 @@ NN_FN void linear_attention(const TableMemory<T> &m, const TableShape &s) {
       const float known = CORRECTS ? sums.known * keys * keep : 0.0f;
       const float change = (to_float(*at.value) - known) * *at.rate;
       for (int i = 0; i < dim; i++) {
-        float &value = at.state[(int64)i * s.value_dim];
-        value = (is_empty ? 0.0f : value * keep) + row[i].x * change * keys;
+        S &value = at.state[(int64)i * s.value_dim];
+        const float old = is_empty ? 0.0f : to_float(value) * keep;
+        value = from_float<S>(old + row[i].x * change * keys);
       }
       *at.out = from_float<T>(sums.found * queries * keep + both * change);
     }
@@ -122,21 +124,21 @@ NN_FN void linear_attention(const TableMemory<T> &m, const TableShape &s) {
 // The same for keys of 32, 64 or up to 256 values that are read 8 at a time. For each
 // 32 of them, 32 more threads share the work. So each one can keep its part of the
 // column in registers, and only has to wait for the others once for each row.
-template <bool CORRECTS, typename T>
-NN_FN void linear_attention_split(const TableMemory<T> &m, const TableShape &s) {
+template <bool CORRECTS, typename T, typename S>
+NN_FN void linear_attention_split(const TableMemory<T, S> &m, const TableShape &s) {
   // Two of them take turns, so that nobody has to wait before writing.
   __shared__ TableSums shared[2][8][32];
   const int lane = threadIdx.x % 32, part = threadIdx.x / 32, parts = s.key_dim / 32;
-  TablePlace<T> at(m, s, blockIdx.x, lane);
+  TablePlace<T, S> at(m, s, blockIdx.x, lane);
   const int rows = at.sequence.rows;
   if (rows == 0) return;
   const bool is_new = at.sequence.is_new(), has_column = at.has_column(s);
   const float scale = 1.0f / sqrtf(s.key_dim);
 
-  float *state = at.state + (int64)part * 32 * s.value_dim;
+  S *state = at.state + (int64)part * 32 * s.value_dim;
   float column[32];
   #pragma unroll
-  for (int i = 0; i < 32; i++) column[i] = is_new ? 0.0f : state[(int64)i * s.value_dim];
+  for (int i = 0; i < 32; i++) column[i] = is_new ? 0.0f : to_float(state[(int64)i * s.value_dim]);
 
   float next_key[4][8], next_query[4][8], next_value;
   const auto read = [&] {
@@ -196,20 +198,23 @@ NN_FN void linear_attention_split(const TableMemory<T> &m, const TableShape &s) 
   }
   if (!has_column) return;
   #pragma unroll
-  for (int i = 0; i < 32; i++) state[(int64)i * s.value_dim] = column[i];
+  for (int i = 0; i < 32; i++) state[(int64)i * s.value_dim] = from_float<S>(column[i]);
 }
 
-#define DEFINE(NAME, T)                                                             \
-  NN_KERNEL nn_gated_delta_##NAME(TableMemory<T> m, TableShape s) {                 \
-    linear_attention<true, T>(m, s);                                                \
-  }                                                                                 \
-  NN_KERNEL nn_gated_delta_split_##NAME(TableMemory<T> m, TableShape s) {           \
-    linear_attention_split<true, T>(m, s);                                          \
-  }                                                                                 \
-  NN_KERNEL nn_selective_scan_##NAME(TableMemory<T> m, TableShape s) {              \
-    linear_attention<false, T>(m, s);                                               \
-  }                                                                                 \
-  NN_KERNEL nn_selective_scan_split_##NAME(TableMemory<T> m, TableShape s) {        \
-    linear_attention_split<false, T>(m, s);                                         \
+#define DEFINE_STATE(NAME, T, S)                                                \
+  NN_KERNEL nn_gated_delta_##NAME(TableMemory<T, S> m, TableShape s) {          \
+    linear_attention<true>(m, s);                                               \
+  }                                                                             \
+  NN_KERNEL nn_gated_delta_split_##NAME(TableMemory<T, S> m, TableShape s) {    \
+    linear_attention_split<true>(m, s);                                         \
+  }                                                                             \
+  NN_KERNEL nn_selective_scan_##NAME(TableMemory<T, S> m, TableShape s) {       \
+    linear_attention<false>(m, s);                                              \
+  }                                                                             \
+  NN_KERNEL nn_selective_scan_split_##NAME(TableMemory<T, S> m, TableShape s) { \
+    linear_attention_split<false>(m, s);                                        \
   }
+#define DEFINE(NAME, T)               \
+  DEFINE_STATE(NAME##_f32, T, float)  \
+  DEFINE_STATE(NAME##_f16, T, half_t)
 NN_FOR_FLOATS(DEFINE)

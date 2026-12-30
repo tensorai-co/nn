@@ -65,7 +65,7 @@ pub struct Pages {
     sequences: Tensor,
     positions: Tensor,
     slots: Tensor,
-    tiles: [usize; 2],
+    tiles: [usize; 8],
     longest: usize,
     /// Positions that the cache must have
     needed: usize,
@@ -83,7 +83,7 @@ impl Pages {
         }
         let (mut table, mut rows) = (Vec::new(), Vec::new());
         let (mut positions, mut slots) = (Vec::new(), Vec::new());
-        let (mut tiles, mut longest, mut needed) = ([0, 0], 0, 0);
+        let (mut tiles, mut longest, mut needed) = ([0; 8], 0, 0);
         for (i, sequence) in sequences.iter().enumerate() {
             let Sequence {
                 pages, cached, new, ..
@@ -95,16 +95,12 @@ impl Pages {
                     pages.len()
                 )));
             }
-            rows.extend([
-                positions.len(),
-                *new,
-                length,
-                tiles[0],
-                tiles[1],
-                sequence.state,
-            ]);
-            tiles[0] += new.div_ceil(64);
-            tiles[1] += new.div_ceil(128);
+            // Tiles of one row start where the rows do.
+            rows.extend([positions.len(), *new, length, sequence.state]);
+            rows.extend(&tiles[1..]);
+            for (i, tiles) in tiles.iter_mut().enumerate() {
+                *tiles += new.div_ceil(1 << i);
+            }
             longest = longest.max(length);
             positions.extend(*cached..length);
             slots.extend(
@@ -138,7 +134,7 @@ impl Pages {
         Ok(Self {
             page_length,
             table: next(&[sequences.len(), columns])?,
-            sequences: next(&[sequences.len(), 6])?,
+            sequences: next(&[sequences.len(), 11])?,
             positions: next(&[parts[2].len()])?,
             slots: next(&[parts[3].len()])?,
             tiles,

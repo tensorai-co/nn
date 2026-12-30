@@ -86,6 +86,13 @@ NN_FN void start_copy(void *to, const void *from) {
                : "r"(shared_address(to)), "l"(from)
                : "memory");
 }
+// The same for 4 bytes.
+NN_FN void start_copy_4(void *to, const void *from) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
+               :
+               : "r"(shared_address(to)), "l"(from)
+               : "memory");
+}
 // Ends a group of copies.
 NN_FN void end_copies() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 // Waits until at most `LEFT` groups are still running.

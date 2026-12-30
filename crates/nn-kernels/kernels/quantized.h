@@ -13,6 +13,12 @@ enum { CODE_F8E4M3, CODE_I8, CODE_U8, CODE_I4, CODE_U4, CODE_F4E2M1 };
   MACRO(u4, CODE_U4, __VA_ARGS__)         \
   MACRO(f4e2m1, CODE_F4E2M1, __VA_ARGS__)
 
+// The order of a weight, the same numbers as in the backend. In a prepared one, what a fast
+// kernel reads together is in one place: 64 bytes from each of 128 rows, then the next 64
+// bytes of the same rows. With ORDER_SCALES, it is the same for every 8 scales of a row.
+// ORDER_POWERS adds that all scales are powers of two in BF16.
+enum { ORDER_ROWS, ORDER_CODES, ORDER_SCALES, ORDER_POWERS };
+
 // A quantized weight: one or more matrices. The same layout as in the backend.
 struct Codes {
   const unsigned char *codes;
@@ -22,6 +28,25 @@ struct Codes {
   int block_rows, block_columns;
   int scale_type, signed_zeros;
   float multiplier;
+  int order;
+
+  // Where byte `at` of a row of codes is.
+  template <int BITS>
+  NN_FN int64 code_at(int64 matrix, int row, int at) const {
+    return find(order >= ORDER_CODES, matrix, row, at, dim * BITS / 8, 64);
+  }
+  // Where scale `at` of a row is, if each row has its own ones.
+  NN_FN int64 scale_at(int64 matrix, int row, int at) const {
+    const int size = (dim + block_columns - 1) / block_columns;
+    return find(order >= ORDER_SCALES, matrix, row, at, size, 8);
+  }
+  NN_FN int64 find(bool prepared, int64 matrix, int row, int at, int size, int width) const {
+    const int64 start = matrix * rows * size;
+    if (!prepared) return start + (int64)row * size + at;
+    const int above = row / 128 * 128, left = at / width * width;
+    return start + (int64)above * size + (int64)left * min(128, rows - above) +
+           (row - above) * min(width, size - left) + at - left;
+  }
 
   // Where the scales of a row start; those of its columns follow. This divides,
   // which is slow, so call it once for each row.

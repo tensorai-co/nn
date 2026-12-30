@@ -213,12 +213,12 @@ struct Rows {
 /// The sequences that have new rows.
 fn sequences(pages: Pages<'_>) -> Result<Vec<Rows>> {
     let table = load_i32(pages.sequences)?;
-    let rows = table.chunks(6).map(|row| {
+    let rows = table.chunks(pages.sequences.last()).map(|row| {
         let at = |i: usize| usize::try_from(row[i]).unwrap_or(0);
         Rows {
             first: at(0),
             count: at(1),
-            slot: at(5),
+            slot: at(3),
             is_new: at(1) == at(2),
         }
     });
@@ -323,12 +323,15 @@ impl Backend for Cpu {
 
     fn binary(&self, operation: Binary, a: View<'_>, b: View<'_>, out: View<'_>) -> Result<()> {
         let (a, b) = (load_f32(a)?, load_f32(b)?);
-        let apply = match operation {
-            Binary::Add => |a, b| a + b,
-            Binary::Sub => |a, b| a - b,
-            Binary::Mul => |a, b| a * b,
-            Binary::Div => |a, b| a / b,
-            Binary::Swiglu => |a, b| ops::silu(a) * b,
+        let apply: &dyn Fn(f32, f32) -> f32 = match operation {
+            Binary::Add => &|a, b| a + b,
+            Binary::Sub => &|a, b| a - b,
+            Binary::Mul => &|a, b| a * b,
+            Binary::Div => &|a, b| a / b,
+            Binary::Swiglu { alpha, beta, limit } => &move |a, b| {
+                let a = if a > limit { limit } else { a };
+                a / (1.0 + (-alpha * a).exp()) * (b.clamp(-limit, limit) + beta)
+            },
             _ => return Err(Error::NoKernel(format!("no CPU kernel for {operation:?}"))),
         };
         let values: Vec<f32> = a.iter().zip(&b).map(|(&a, &b)| apply(a, b)).collect();
@@ -361,6 +364,20 @@ impl Backend for Cpu {
             })
             .collect();
         store_f32(out, &values)
+    }
+
+    fn weighted_sum(&self, x: View<'_>, weights: View<'_>, out: View<'_>) -> Result<()> {
+        let dim = out.last();
+        let (x, weights) = (load_f32(x)?, load_f32(weights)?);
+        let mut sums = vec![0.0; out.layout.len()];
+        let each = weights.len() * dim / sums.len();
+        for (i, (row, weight)) in x.chunks_exact(dim).zip(weights).enumerate() {
+            let sums = &mut sums[i / each * dim..][..dim];
+            sums.iter_mut()
+                .zip(row)
+                .for_each(|(sum, x)| *sum += x * weight);
+        }
+        store_f32(out, &sums)
     }
 
     fn masked_fill(&self, x: View<'_>, mask: View<'_>, value: f32, out: View<'_>) -> Result<()> {
@@ -477,6 +494,7 @@ impl Backend for Cpu {
         _: KernelPolicy,
         x: View<'_>,
         weight: Weight<'_>,
+        bias: Option<View<'_>>,
         groups: View<'_>,
         out: View<'_>,
     ) -> Result<()> {
@@ -487,7 +505,13 @@ impl Backend for Cpu {
             .collect::<Result<Vec<_>>>()?;
         let (dim, rows) = (x.last(), out.last());
         let x = load_f32(x)?;
-        let values = with_rows(weight, |row| ops::linear(&x, dim, &groups, rows, row))?;
+        let mut values = with_rows(weight, |row| ops::linear(&x, dim, &groups, rows, row))?;
+        if let Some(bias) = bias.map(load_f32).transpose()? {
+            for (row, group) in values.chunks_mut(rows).zip(groups) {
+                let bias = &bias[group * rows..][..rows];
+                row.iter_mut().zip(bias).for_each(|(v, b)| *v += b);
+            }
+        }
         store_f32(out, &values)
     }
 
@@ -534,7 +558,8 @@ impl Backend for Cpu {
         let table = load_i32(pages.table)?;
         let columns = pages.table.last();
         let count = |value: i32| usize::try_from(value).unwrap_or(0);
-        for (i, sequence) in load_i32(pages.sequences)?.chunks(6).enumerate() {
+        let table_columns = pages.sequences.last();
+        for (i, sequence) in load_i32(pages.sequences)?.chunks(table_columns).enumerate() {
             let [first, rows, keys] = [0, 1, 2].map(|i| count(sequence[i]));
             if rows == 0 {
                 continue;

@@ -4,7 +4,8 @@
 // (https://arxiv.org/abs/2307.08691).
 //
 // Each block of 4 warps computes up to ROWS query rows and walks over the keys
-// in groups of KEYS. As in the portable version, the largest score so far is
+// in groups of KEYS. The rows are from all heads that share the keys, if that
+// needs fewer blocks. As in the portable version, the largest score so far is
 // tracked, so the table of scores is never stored. While the scores of a group
 // are computed, its values are on their way from main memory, and after that
 // the next keys are.
@@ -87,34 +88,27 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
   Row *q = (Row *)shared, *k = q + ROWS;
   Value *v = (Value *)(k + KEYS);
 
-  const Rows<PAGED> block(m, s, blockIdx.x, gridDim.x, ROWS, ROWS == 64 ? 3 : 4);
-  const T *query = m.query + block.before * DIM, *key = m.key + block.key;
-  const T *value = m.value + block.value;
-  T *out = m.out + block.before * VALUES;
-  const unsigned char *mask = m.mask;
-  if (mask) {
-    const int64 at = block.before / s.length;
-    mask += at / s.heads * s.mask[0] + at % s.heads * s.mask[1] + (int64)block.first * s.key_length;
-  }
+  const Rows<PAGED> block(m, s, blockIdx.x, gridDim.x);
+  const T *key = m.key + block.key, *value = m.value + block.value;
 
   const int GROUPS = ROWS / WARPS / 16, COLUMNS = KEYS / 8;
   const int lane = threadIdx.x % 32, r = lane / 4, c = lane % 4 * 2;
   const int warp_row = threadIdx.x / 32 * GROUPS * 16;
-  const int rows = min(ROWS, block.length - block.first), first = block.first;
+  const int rows = block.count;
   const bool active = warp_row < rows;
-  const int begin = block.low(s, first) / KEYS * KEYS + blockIdx.y * part_keys;
-  const int end = min(block.high(s, first + rows - 1), begin + part_keys);
+  const int begin = block.low(s, block.first) / KEYS * KEYS + blockIdx.y * part_keys;
+  const int end = min(block.high(s, block.position(s, rows - 1)), begin + part_keys);
   // Every row of this warp sees all keys between these two.
-  const int free_from = block.low(s, first + min(rows, warp_row + GROUPS * 16) - 1);
-  const int free_to = mask ? 0 : block.high(s, first + warp_row);
+  const int free_from = block.low(s, block.position(s, min(rows, warp_row + GROUPS * 16) - 1));
+  const int free_to = m.mask ? 0 : block.high(s, block.position(s, warp_row));
   const float scale = s.scale * 1.44269504f;  // for powers of 2, not of e
 
   // Starts copying the rows of a cache from row `from` on.
   const auto start_cache = [&](auto to, const T *cache, int64 stride, int from, int size) {
     start_rows<KEYS>(to, cache, 0, block.key_length - from, 0, size,
-                     [&](int i) { return block.slot(from + i) * stride; });
+                     [&](int i) { return block.slot(s, from + i) * stride; });
   };
-  start_tile<ROWS, DIM>(q, query, 0, rows, 0, DIM);
+  start_rows<ROWS>(q, m.query, 0, rows, 0, DIM, [&](int i) { return block.row(s, i) * DIM; });
   if (begin < end) start_cache(k, key, s.key[2], begin, DIM);
   end_copies();
 
@@ -158,13 +152,13 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
 #pragma unroll
         for (int p = 0; p < 4; p++) {
           const int row = warp_row + g * 16 + r + p / 2 * 8;
-          const int low = block.low(s, first + row), high = block.high(s, first + row);
+          const int position = block.position(s, row);
+          const int low = block.low(s, position), high = block.high(s, position);
+          const unsigned char *mask = m.mask && row < rows ? block.mask(m, s, row) : nullptr;
 #pragma unroll
           for (int j = 0; j < COLUMNS; j++) {
             const int at = start + j * 8 + c + p % 2;
-            if (at < low || at >= high ||
-                (mask && row < rows && !mask[(int64)row * s.key_length + at]))
-              score[g][j][p] = NONE;
+            if (at < low || at >= high || (mask && !mask[at])) score[g][j][p] = NONE;
           }
         }
       }
@@ -205,8 +199,9 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
       const int row = warp_row + g * 16 + r + h * 8;
       float total = across_row(result.total[g][h], Add());
       if (row >= rows) continue;
+      const int64 place = block.row(s, row);
       if (sums) {
-        const int64 to = blockIdx.y * s.rows + block.before + row;
+        const int64 to = blockIdx.y * s.rows + place;
         if (c == 0) stats[to] = {result.max[g][h] * scale, total};
 #pragma unroll
         for (int d = 0; d < VALUES / 8; d++)
@@ -214,11 +209,11 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
                                                     result.sum[g][d][h * 2 + 1]};
         continue;
       }
-      if (m.sink && total > 0.0f) total += sink_weight(m, s, block.before + row, result.max[g][h] * scale);
+      if (m.sink && total > 0.0f) total += sink_weight(m, s, place, result.max[g][h] * scale);
       const float share = total > 0.0f ? 1.0f / total : 0.0f;
 #pragma unroll
       for (int d = 0; d < VALUES / 8; d++)
-        *(unsigned *)&out[(int64)row * VALUES + d * 8 + c] =
+        *(unsigned *)&m.out[place * VALUES + d * 8 + c] =
             pack<T>(result.sum[g][d][h * 2] * share, result.sum[g][d][h * 2 + 1] * share);
     }
   }

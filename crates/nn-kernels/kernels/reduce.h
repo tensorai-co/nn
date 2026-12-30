@@ -61,6 +61,36 @@ NN_FN void reduce_columns(const T *x, T *out, int64 count, const Strided &s, int
   out[i] = from_float<T>(finish(operation, value, size));
 }
 
+// Adds up `each` neighboring rows of x, each times its weight. One thread for each value
+// of the result, or for 8 of them.
+template <typename T>
+NN_FN void weighted_sum(const T *x, const float *weights, T *out, int64 count, int each, int dim) {
+  for (int64 i = first_item(); i < count; i += item_step()) {
+    const int64 row = i / dim;
+    float sum = 0.0f;
+    for (int k = 0; k < each; k++)
+      sum += to_float(x[(row * each + k) * dim + i % dim]) * weights[row * each + k];
+    out[i] = from_float<T>(sum);
+  }
+}
+template <typename T>
+NN_FN void weighted_sum_eight(const T *x, const float *weights, T *out, int64 count, int each,
+                              int dim) {
+  for (int64 i = first_item(); i < count; i += item_step()) {
+    const int64 row = i / (dim / 8);
+    const int at = i % (dim / 8) * 8;
+    float sums[8] = {};
+    for (int k = 0; k < each; k++) {
+      float values[8];
+      read_eight(x + (row * each + k) * dim + at, values);
+      const float weight = weights[row * each + k];
+      #pragma unroll
+      for (int j = 0; j < 8; j++) sums[j] += values[j] * weight;
+    }
+    write_eight(out + i * 8, sums);
+  }
+}
+
 #define DEFINE(NAME, T)                                                                      \
   NN_KERNEL nn_reduce_##NAME(const T *x, T *out, int64 count, Strided s, int size, int64 step, \
                              int operation) {                                                \
@@ -73,5 +103,13 @@ NN_FN void reduce_columns(const T *x, T *out, int64 count, const Strided &s, int
   NN_KERNEL nn_reduce_columns_##NAME(const T *x, T *out, int64 count, Strided s, int size,    \
                                      int64 step, int operation) {                            \
     reduce_columns(x, out, count, s, size, step, operation);                                 \
+  }                                                                                          \
+  NN_KERNEL nn_weighted_sum_##NAME(const T *x, const float *weights, T *out, int64 count,     \
+                                   int each, int dim) {                                      \
+    weighted_sum(x, weights, out, count, each, dim);                                         \
+  }                                                                                          \
+  NN_KERNEL nn_weighted_sum_eight_##NAME(const T *x, const float *weights, T *out,            \
+                                         int64 count, int each, int dim) {                   \
+    weighted_sum_eight(x, weights, out, count, each, dim);                                   \
   }
 NN_FOR_FLOATS(DEFINE)

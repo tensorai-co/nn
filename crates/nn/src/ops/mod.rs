@@ -11,8 +11,8 @@ mod select;
 pub use attention::{AttentionOptions, attention, rope, rope_frequencies, rope_interleaved};
 pub use linear::{grouped_linear, linear, matmul};
 pub use math::{
-    add, affine, clamp, div, exp, gelu, gelu_tanh, masked_fill, max, mean, mul, relu, sigmoid,
-    silu, softplus, sub, sum, swiglu, tanh,
+    SwigluOptions, add, affine, clamp, div, exp, gelu, gelu_tanh, masked_fill, max, mean, mul,
+    relu, sigmoid, silu, softplus, sub, sum, swiglu, swiglu_with, tanh, weighted_sum,
 };
 pub use norm::{layer_norm, rms_norm, softmax};
 pub use recurrent::{causal_conv1d, gated_delta, selective_scan};

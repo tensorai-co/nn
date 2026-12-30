@@ -13,11 +13,28 @@
 #define STAGES 4
 
 struct GroupedShape {
-  int count;  // rows of x
+  int count;  // rows of the result
   int rows;   // of each matrix
   int dim;
-  int block_rows;  // rows of x for each block without `parts`, at most ROWS
+  int block_rows;  // rows for each block without `parts`, at most ROWS
+  int each;        // how many rows of the result one row of x has, next to each other
+  int padding;
+  const void *bias;  // [matrices, rows], or null
 };
+
+// Tells a block which rows are its own. The rows of x follow those of the result.
+template <int ROWS>
+NN_FN void pick_rows(int *picked, const int3 &mine, const int *order, const GroupedShape &s) {
+  if (threadIdx.x >= mine.y - mine.x) return;
+  const int at = mine.x + threadIdx.x, row = order ? order[at] : at;
+  picked[threadIdx.x] = row;
+  picked[ROWS + threadIdx.x] = s.each > 1 ? row / s.each : row;
+}
+// The bias for one value.
+template <typename T>
+NN_FN float bias_of(const GroupedShape &s, int group, int row) {
+  return s.bias ? to_float(((const T *)s.bias)[(int64)group * s.rows + row]) : 0.0f;
+}
 
 template <typename T>
 using TileRow = T[DEPTH];
@@ -41,10 +58,7 @@ NN_FN void grouped_linear(const T *x, Source source, const int3 *parts, const in
   const int count = mine.y - mine.x, n = blockIdx.y * COLUMNS;
   const int steps = (s.dim + DEPTH - 1) / DEPTH;
   if (count <= 0) return;
-  if (threadIdx.x < count) {
-    const int at = mine.x + threadIdx.x;
-    picked[threadIdx.x] = order ? order[at] : at;
-  }
+  pick_rows<ROWS>(picked, mine, order, s);
   const bool valid = mine.z >= 0;
   source.pick(s, valid ? mine.z : 0, n);
   __syncthreads();
@@ -57,7 +71,7 @@ NN_FN void grouped_linear(const T *x, Source source, const int3 *parts, const in
     if (step < steps) {
       const int depth = step * DEPTH;
       start_rows<ROWS>(left[step % STAGES], x, 0, count, depth, s.dim,
-                       [&](int i) { return (int64)picked[i] * s.dim; });
+                       [&](int i) { return (int64)picked[ROWS + i] * s.dim; });
     }
     source.start(stages, step);
     end_copies();
@@ -93,7 +107,8 @@ NN_FN void grouped_linear(const T *x, Source source, const int3 *parts, const in
       for (int p = 0; p < 4; p++) {
         const int at = row + i * 16 + r + p / 2 * 8, to = n + column + j * 8 + c + p % 2;
         if (at < count && to < s.rows)
-          out[(int64)picked[at] * s.rows + to] = from_float<T>(valid ? sum[i][j][p] : NAN);
+          out[(int64)picked[at] * s.rows + to] =
+              from_float<T>(valid ? sum[i][j][p] + bias_of<T>(s, mine.z, to) : NAN);
       }
     }
   }

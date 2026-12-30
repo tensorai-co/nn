@@ -61,9 +61,11 @@ pub fn softmax(row: &mut [f32]) {
 /// Writes the values of the numbered row of a weight.
 pub type Row<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
 
-/// Each row of `x` times the transpose of its matrix, which has `rows` rows.
+/// Row `i` of the result is row `i / each` of `x` times the transpose of matrix `groups[i]`,
+/// which has `rows` rows. `each` is how many times as many groups there are as rows of `x`.
 pub fn linear(x: &[f32], dim: usize, groups: &[usize], rows: usize, weight: &Row<'_>) -> Vec<f32> {
-    // The rows of `x` that use each matrix
+    let each = (groups.len() * dim / x.len().max(1)).max(1);
+    // The rows of the result that use each matrix
     let mut users = vec![Vec::new(); groups.iter().max().map_or(0, |max| max + 1)];
     for (i, &group) in groups.iter().enumerate() {
         users[group].push(i);
@@ -80,7 +82,7 @@ pub fn linear(x: &[f32], dim: usize, groups: &[usize], rows: usize, weight: &Row
                 }
                 users
                     .iter()
-                    .map(|x_row| dot(&x[x_row * dim..][..dim], row))
+                    .map(|i| dot(&x[i / each * dim..][..dim], row))
                     .collect()
             },
         )
