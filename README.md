@@ -98,8 +98,8 @@ in one cache that is divided into pages. `Pages` tells `attention` which pages
 belong to which sequence.
 
 Newer models also have layers that remember something of a fixed size, however long
-the text gets: `gated_delta` and `selective_scan` keep a table for each head, and
-`causal_conv1d` the last few positions. `Pages` also says which of these states belongs to
+the text gets: `gated_delta`, `selective_scan` and `selective_scan_each` keep a table for
+each head, and `causal_conv1d` the last few positions. `Pages` also says which of these states belongs to
 which sequence.
 
 ## Quantized weights
@@ -142,8 +142,8 @@ GPU reads fastest, without taking more memory. The results stay the same.
 
 | Group | Functions |
 |---|---|
-| Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `attention` |
-| Layers with a state | `gated_delta`, `selective_scan`, `causal_conv1d` |
+| Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `round_rows`, `attention` |
+| Layers with a state | `gated_delta`, `selective_scan`, `selective_scan_each`, `causal_conv1d` |
 | Joined | `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`, `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates` |
 | Positions | `rope`, `rope_interleaved`, `rope_frequencies` |
 | Activations | `silu`, `glu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax`, `xielu` |
@@ -179,7 +179,7 @@ A kernel is one way to run an operation. Five operations have several:
 | `attention` | `flash` | `F16` and `BF16` on Ampere GPUs and later, common head sizes |
 | `attention` | `portable` | Every GPU |
 | `gated_delta`, `selective_scan` | `split` | Every GPU, for keys of 32, 64 or up to 256 values |
-| `gated_delta`, `selective_scan` | `portable` | Every GPU |
+| `gated_delta`, `selective_scan`, `selective_scan_each` | `portable` | Every GPU |
 
 The first one that fits is used, or `portable` where it is faster for the size at
 hand. `nn::kernels(&device)` lists them. To compare results, or to look for a

@@ -111,11 +111,15 @@ fn convolve(
 /// the shape of `value`. The rows are the new positions of all sequences, as
 /// described by `pages`.
 ///
+/// `decay` can also be `[length, heads, key_dim]`. Then each part of a key fades at its own
+/// speed, as in Kimi Delta Attention.
+///
 /// `state` has the tables and is changed. It is `[slots, heads, key_dim, value_dim]`, and
 /// either `F32` or `F16`. Reading and writing it takes most of the time in calls with few
 /// positions, and `F16` is half the size. It rounds the tables after each call.
 #[doc(alias = "linear_attention")]
 #[doc(alias = "gated_delta_net")]
+#[doc(alias = "kimi_delta_attention")]
 pub fn gated_delta(
     query: &Tensor,
     key: &Tensor,
@@ -157,6 +161,56 @@ pub fn selective_scan(
     linear_attention(Rule::SelectiveScan, inputs, state, pages)
 }
 
+/// The state space models of the first Mamba: [`selective_scan`] for many heads with one
+/// value each, where each value of a state fades at its own speed.
+///
+/// `query` and `key` are `[length, dim]` and the same for all heads, and `value` is
+/// `[length, heads]`. `speed` is `[heads, dim]`, below 0, and `rate` is `[length, heads]`,
+/// both `F32`. `state` is `[slots, heads, dim]`, either `F32` or `F16`. For each position,
+/// in order, a head does this:
+///
+/// 1. Its state is multiplied by `exp(rate * speed)`.
+/// 2. `key`, multiplied by `value` and `rate`, is added to it.
+/// 3. The result is the sum of the state multiplied by `query`.
+///
+/// Papers call `key` B, `query` C, `value` x, `speed` A and `rate` Δ.
+#[doc(alias = "mamba")]
+#[doc(alias = "ssm")]
+pub fn selective_scan_each(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    speed: &Tensor,
+    rate: &Tensor,
+    state: &Tensor,
+    pages: &Pages,
+) -> Result<Tensor> {
+    let (&[length, dim], &[rows, heads], &[slots, ..]) =
+        (query.shape(), value.shape(), state.shape())
+    else {
+        return shape_error(format!(
+            "query is {:?}, value is {:?} and state is {:?}",
+            query.shape(),
+            value.shape(),
+            state.shape()
+        ));
+    };
+    if state.shape() != [slots, heads, dim] {
+        return shape_error(format!(
+            "state is {:?} for {heads} heads with {dim} values",
+            state.shape()
+        ));
+    }
+    // A copy of the state would lose what is written to it.
+    check_packed("selective_scan_each", state)?;
+    let query = query.reshape([length, 1, dim])?;
+    let key = key.reshape([length, 1, dim])?;
+    let value = value.reshape([rows, heads, 1])?;
+    let state = state.reshape([slots, heads, dim, 1])?;
+    let inputs = [&query, &key, &value, speed, rate];
+    linear_attention(Rule::SelectiveScanEach, inputs, &state, pages)?.reshape([rows, heads])
+}
+
 fn linear_attention(
     rule: Rule,
     [query, key, value, decay, rate]: [&Tensor; 5],
@@ -166,6 +220,7 @@ fn linear_attention(
     let name = match rule {
         Rule::GatedDelta => "gated_delta",
         Rule::SelectiveScan => "selective_scan",
+        Rule::SelectiveScanEach => "selective_scan_each",
     };
     check_float(name, query)?;
     for (other, dtype) in [
@@ -189,7 +244,13 @@ fn linear_attention(
                 && key_heads > 0
                 && heads % key_heads == 0
                 && dim > 0
-                && decay.shape() == [length, heads]
+                && match rule {
+                    Rule::SelectiveScanEach => decay.shape() == [heads, dim],
+                    Rule::GatedDelta if decay.shape().len() == 3 => {
+                        decay.shape() == [length, heads, dim]
+                    }
+                    _ => decay.shape() == [length, heads],
+                }
                 && rate.shape() == [length, heads]
                 && table == [heads, dim, value_dim] =>
         {

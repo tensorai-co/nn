@@ -210,6 +210,34 @@ struct Rows {
     is_new: bool,
 }
 
+/// [`Rule::SelectiveScanEach`]
+fn selective_scan_each(inputs: LinearAttention<'_>, out: View<'_>) -> Result<()> {
+    let [query, key, value] = [inputs.query, inputs.key, inputs.value].map(load_f32);
+    let (query, key, value) = (query?, key?, value?);
+    let (speed, rate) = (load_f32(inputs.decay)?, load_f32(inputs.rate)?);
+    let mut states = load_f32(inputs.state)?;
+    let (heads, dim) = (inputs.value.shape()[1], inputs.key.last());
+    let mut values = vec![0.0; value.len()];
+    for rows in sequences(inputs.pages)? {
+        for head in 0..heads {
+            let state = &mut states[(rows.slot * heads + head) * dim..][..dim];
+            if rows.is_new {
+                state.fill(0.0);
+            }
+            for row in rows.first..rows.first + rows.count {
+                let at = row * heads + head;
+                for (i, s) in state.iter_mut().enumerate() {
+                    let keep = (rate[at] * speed[head * dim + i]).exp();
+                    *s = *s * keep + key[row * dim + i] * value[at] * rate[at];
+                    values[at] += query[row * dim + i] * *s;
+                }
+            }
+        }
+    }
+    store_f32(inputs.state, &states)?;
+    store_f32(out, &values)
+}
+
 /// The sequences that have new rows.
 fn sequences(pages: Pages<'_>) -> Result<Vec<Rows>> {
     let table = load_i32(pages.sequences)?;
@@ -246,7 +274,7 @@ impl Backend for Cpu {
         let operations = ["linear", "grouped_linear", "attention"];
         operations
             .into_iter()
-            .chain(["gated_delta", "selective_scan"])
+            .chain(["gated_delta", "selective_scan", "selective_scan_each"])
             .map(|operation| {
                 KernelInfo::new(
                     operation,
@@ -388,6 +416,18 @@ impl Backend for Cpu {
                 *v = value;
             }
         }
+        store_f32(out, &values)
+    }
+
+    fn round_rows(&self, x: View<'_>, out: View<'_>) -> Result<()> {
+        let mut values = load_f32(x)?;
+        values.par_chunks_mut(x.last().max(1)).for_each(|row| {
+            let largest = row.iter().fold(1e-5f32, |most, v| most.max(v.abs()));
+            let scale = 127.0 / largest;
+            for value in row {
+                *value = (*value * scale).round_ties_even() / scale;
+            }
+        });
         store_f32(out, &values)
     }
 
@@ -659,6 +699,7 @@ impl Backend for Cpu {
         let run = match inputs.rule {
             Rule::GatedDelta => ops::gated_delta,
             Rule::SelectiveScan => ops::selective_scan,
+            Rule::SelectiveScanEach => return selective_scan_each(inputs, out),
         };
         let views = [inputs.query, inputs.key, inputs.value];
         let views = [views[0], views[1], views[2], inputs.decay, inputs.rate];
@@ -678,11 +719,20 @@ impl Backend for Cpu {
                 }
                 for row in rows.first..rows.first + rows.count {
                     let at = row * heads + head;
+                    let mut keep = 1.0;
+                    if inputs.decay.shape().len() == 3 {
+                        let decay = &decay[at * key_dim..][..key_dim];
+                        for (values, keep) in state.chunks_mut(value_dim).zip(decay) {
+                            values.iter_mut().for_each(|v| *v *= keep);
+                        }
+                    } else {
+                        keep = decay[at];
+                    }
                     let from = (row * key_heads + head * key_heads / heads) * key_dim;
                     run(
                         [&query[from..][..key_dim], &key[from..][..key_dim]],
                         &value[at * value_dim..][..value_dim],
-                        [decay[at], rate[at]],
+                        [keep, rate[at]],
                         state,
                         &mut values[at * value_dim..][..value_dim],
                     );

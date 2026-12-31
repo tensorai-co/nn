@@ -17,8 +17,9 @@ pub use ops::{
     argsort, attention, cat, causal_conv1d, causal_conv1d_silu, clamp, div, embedding, exp,
     gated_delta, gated_delta_rates, gated_rms_norm, gather, gelu, gelu_tanh, glu, grouped_linear,
     layer_norm, linear, masked_fill, matmul, max, mean, mul, relu, rms_norm, rope,
-    rope_frequencies, rope_interleaved, selective_scan, sigmoid, silu, softmax, softplus,
-    store_heads, sub, sum, swiglu, swiglu_with, tanh, top_k, top_k_softmax, weighted_sum, xielu,
+    rope_frequencies, rope_interleaved, round_rows, selective_scan, selective_scan_each, sigmoid,
+    silu, softmax, softplus, store_heads, sub, sum, swiglu, swiglu_with, tanh, top_k,
+    top_k_softmax, weighted_sum, xielu,
 };
 pub use pages::{Pages, Sequence};
 pub use quantized::{Quantized, Weight};

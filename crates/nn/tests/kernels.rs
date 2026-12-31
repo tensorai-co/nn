@@ -668,9 +668,10 @@ fn linear_attention() {
         nn::selective_scan(q, k, v, decay, rate, state, pages)
     };
     let count = LENGTHS.iter().map(|(_, new)| new).sum();
-    for (name, run) in [
-        ("gated_delta", gated_delta),
-        ("selective_scan", selective_scan),
+    for (name, run, fades_each) in [
+        ("gated_delta", gated_delta, false),
+        ("gated_delta", gated_delta, true),
+        ("selective_scan", selective_scan, false),
     ] {
         let mut ran = Vec::new();
         for (dtype, sizes) in FLOATS.into_iter().flat_map(|dtype| {
@@ -687,7 +688,9 @@ fn linear_attention() {
             sizes.map(|sizes| (dtype, sizes))
         }) {
             let [heads, key_heads, dim, value_dim] = sizes;
-            let label = format!("{heads} heads, {key_heads} for keys, {dim} to {value_dim}");
+            let label = format!(
+                "{heads} heads, {key_heads} for keys, {dim} to {value_dim}, each {fades_each}"
+            );
             let limit = tolerance(dtype);
             for state_type in [DType::F32, DType::F16] {
                 let limit = limit.max(tolerance(state_type));
@@ -697,15 +700,16 @@ fn linear_attention() {
                     let q = wide.slice(2, 0..dim)?;
                     let k = wide.slice(2, dim..2 * dim)?;
                     let v = random(&[count, heads, value_dim], dtype, 2, device)?;
-                    let share = |seed| {
-                        let x = random(&[count, heads], DType::F32, seed, device)?;
+                    let share = |shape: &[usize], seed| {
+                        let x = random(shape, DType::F32, seed, device)?;
                         nn::sigmoid(&nn::affine(&x, 1.0, 1.0)?)
                     };
+                    let decay = &[count, heads, dim][..if fades_each { 3 } else { 2 }];
                     let slots = LENGTHS.len() + 3;
                     let state = [slots, heads, dim, value_dim];
                     let state = random(&state, state_type, 5, device)?;
                     let pages = with_states(&LENGTHS, device)?;
-                    let inputs = [&q, &k, &v, &share(3)?, &share(4)?];
+                    let inputs = [&q, &k, &v, &share(decay, 3)?, &share(&[count, heads], 4)?];
                     let y = run(inputs, &state, &pages)?;
                     both(&y, &state)
                 }));
@@ -713,6 +717,43 @@ fn linear_attention() {
         }
         check_all_ran(name, &ran);
     }
+}
+
+#[test]
+fn selective_scan_each() {
+    let count = LENGTHS.iter().map(|(_, new)| new).sum();
+    let mut ran = Vec::new();
+    for dtype in FLOATS {
+        for (heads, dim) in [(5120, 16), (100, 128), (32, 7), (1, 1), (33, 16)] {
+            for state_type in [DType::F32, DType::F16] {
+                let label = format!("{heads} heads, {dim} values");
+                let limit = tolerance(dtype).max(tolerance(state_type));
+                ran.extend(compare(
+                    "selective_scan_each",
+                    dtype,
+                    limit,
+                    &label,
+                    |device| {
+                        let wide = random(&[count, 2 * dim], dtype, 1, device)?;
+                        let (q, k) = (wide.slice(1, 0..dim)?, wide.slice(1, dim..2 * dim)?);
+                        let v = random(&[count, heads + 8], dtype, 2, device)?;
+                        let v = v.slice(1, 0..heads)?;
+                        let positive = |shape: [usize; 2], seed| {
+                            nn::sigmoid(&random(&shape, DType::F32, seed, device)?)
+                        };
+                        let speed = nn::affine(&positive([heads, dim], 3)?, -2.0, 0.0)?;
+                        let rate = positive([count, heads], 4)?;
+                        let slots = LENGTHS.len() + 3;
+                        let state = random(&[slots, heads, dim], state_type, 5, device)?;
+                        let pages = with_states(&LENGTHS, device)?;
+                        let y = nn::selective_scan_each(&q, &k, &v, &speed, &rate, &state, &pages)?;
+                        both(&y, &state)
+                    },
+                ));
+            }
+        }
+    }
+    check_all_ran("selective_scan_each", &ran);
 }
 
 #[test]
@@ -921,6 +962,7 @@ fn everything_else() {
             };
             let dim = shape[3];
             check("softmax", &nn::softmax);
+            check("round_rows", &nn::round_rows);
             check("argmax", &nn::argmax);
             check("add", &|x| nn::add(x, &x.slice(2, 0..1)?));
             check("mul", &|x| {

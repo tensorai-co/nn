@@ -316,6 +316,79 @@ fn with_states(
 }
 
 #[test]
+fn rows_are_rounded_to_steps_of_their_largest_value() {
+    for device in devices() {
+        // The largest value of the first row is 127 steps of 0.5. Halves go to the even step.
+        let x = [-63.5f32, 0.7, 0.75, 1.25, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0];
+        let x = Tensor::from_slice(&x, [2, 5], &device).unwrap();
+        let y = nn::round_rows(&x).unwrap().to_vec::<f32>().unwrap();
+        let expected = [-63.5, 0.5, 1.0, 1.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0];
+        close("round_rows", &y, &expected, 1e-6);
+    }
+}
+
+/// With the same speed for all values of a head, it is the same as `selective_scan`.
+#[test]
+fn selective_scan_each_with_equal_speeds() {
+    const LENGTH: usize = 9;
+    for device in devices() {
+        let q = random(&[LENGTH, 4], 1, &device);
+        let k = random(&[LENGTH, 4], 2, &device);
+        let v = random(&[LENGTH, 6], 3, &device);
+        let rate = nn::sigmoid(&random(&[LENGTH, 6], 4, &device)).unwrap();
+        let speed = Tensor::from_slice(&[-0.5f32; 24], [6, 4], &device).unwrap();
+        let decay = nn::exp(&nn::affine(&rate, -0.5, 0.0).unwrap()).unwrap();
+        let states = [[2, 6, 4, 1], [2, 6, 4, 1]];
+        let states = states.map(|shape| random(&shape, 5, &device));
+        let sequence = Sequence {
+            pages: vec![0],
+            cached: 0,
+            new: LENGTH,
+            state: 1,
+        };
+        let pages = Pages::new(16, &[sequence], &device).unwrap();
+        let row = |x: &Tensor| x.reshape([LENGTH, 1, 4]).unwrap();
+        let wide = v.reshape([LENGTH, 6, 1]).unwrap();
+        let expected =
+            nn::selective_scan(&row(&q), &row(&k), &wide, &decay, &rate, &states[0], &pages);
+        let state = states[1].reshape([2, 6, 4]).unwrap();
+        let y = nn::selective_scan_each(&q, &k, &v, &speed, &rate, &state, &pages).unwrap();
+        let get = |x: &Tensor| x.to_vec::<f32>().unwrap();
+        close("result", &get(&y), &get(&expected.unwrap()), 1e-5);
+        close("state", &get(&states[1]), &get(&states[0]), 1e-5);
+    }
+}
+
+/// With the same decay for all values of a key, it is the same as one decay for each head.
+#[test]
+fn gated_delta_with_equal_decays() {
+    const LENGTH: usize = 9;
+    for device in devices() {
+        let q = random(&[LENGTH, 2, 32], 1, &device);
+        let k = random(&[LENGTH, 2, 32], 2, &device);
+        let v = random(&[LENGTH, 2, 40], 3, &device);
+        let share = |seed| nn::sigmoid(&random(&[LENGTH, 2], seed, &device)).unwrap();
+        let (decay, rate) = (share(4), share(5));
+        let zeros = Tensor::zeros([LENGTH, 2, 32], DType::F32, &device).unwrap();
+        let each = nn::add(&decay.reshape([LENGTH, 2, 1]).unwrap(), &zeros).unwrap();
+        let sequence = Sequence {
+            pages: vec![0],
+            cached: 3,
+            new: LENGTH,
+            state: 1,
+        };
+        let pages = Pages::new(16, &[sequence], &device).unwrap();
+        let [one, other] = [decay, each].map(|decay| {
+            let state = random(&[2, 2, 32, 40], 6, &device);
+            let y = nn::gated_delta(&q, &k, &v, &decay, &rate, &state, &pages).unwrap();
+            [y, state].map(|x| x.to_vec::<f32>().unwrap())
+        });
+        close("result", &one[0], &other[0], 1e-5);
+        close("state", &one[1], &other[1], 1e-5);
+    }
+}
+
+#[test]
 fn states_can_be_filled_in_any_number_of_steps() {
     const LENGTH: usize = 20;
     for device in devices() {

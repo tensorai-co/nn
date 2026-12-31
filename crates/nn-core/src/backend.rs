@@ -321,6 +321,9 @@ pub enum Rule {
     GatedDelta,
     /// It adds the value.
     SelectiveScan,
+    /// It adds the value, and each row of a table fades at its own speed. Then `decay` has
+    /// these speeds, as `[heads, key_dim]`, and `value_dim` and `key_heads` are 1.
+    SelectiveScanEach,
 }
 
 /// Inputs of [`Backend::linear_attention`]. Only the last dimension of the first three
@@ -335,7 +338,8 @@ pub struct LinearAttention<'a> {
     pub key: View<'a>,
     /// `[length, heads, value_dim]`
     pub value: View<'a>,
-    /// `F32`, `[length, heads]`
+    /// `F32`, `[length, heads]`. For [`Rule::GatedDelta`], it can also have a number for
+    /// each value of a key: `[length, heads, key_dim]`.
     pub decay: View<'a>,
     /// `F32`, `[length, heads]`
     pub rate: View<'a>,
@@ -460,6 +464,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn memory(&self) -> Result<Option<(usize, usize)>>;
     /// Waits for all queued work.
     fn synchronize(&self) -> Result<()>;
+
+    /// Rounds each row to whole steps of 1/127 of its largest absolute value, which is at
+    /// least 1e-5. The rows are packed.
+    fn round_rows(&self, x: View<'_>, out: View<'_>) -> Result<()>;
 
     /// Copies and converts. Both sides may have any strides, but they do not
     /// share memory.

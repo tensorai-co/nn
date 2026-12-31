@@ -1,5 +1,6 @@
 use crate::{
     DType, Error, Quantized, Result, Tensor, Weight, embedding, layer_norm, linear, rms_norm,
+    round_rows,
 };
 
 /// A linear layer: a weight and an optional bias.
@@ -7,6 +8,7 @@ use crate::{
 pub struct Linear {
     weight: Weight,
     bias: Option<Tensor>,
+    rounds_inputs: bool,
 }
 
 impl Linear {
@@ -15,11 +17,24 @@ impl Linear {
     /// `weight` is a [`Tensor`] or [`Quantized`](crate::Quantized).
     pub fn new(weight: impl Into<Weight>, bias: Option<Tensor>) -> Self {
         let weight = weight.into();
-        Self { weight, bias }
+        Self {
+            weight,
+            bias,
+            rounds_inputs: false,
+        }
+    }
+
+    /// Calls [`round_rows`] on everything that goes in, as BitNet does.
+    pub fn with_rounded_inputs(mut self) -> Self {
+        self.rounds_inputs = true;
+        self
     }
 
     /// Calls [`linear`].
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if self.rounds_inputs {
+            return linear(&round_rows(x)?, &self.weight, self.bias.as_ref());
+        }
         linear(x, &self.weight, self.bias.as_ref())
     }
 }

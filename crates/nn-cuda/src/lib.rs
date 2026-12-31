@@ -55,6 +55,8 @@ const LARGEST_HEAD: usize = 1024;
 
 /// The largest key that `linear_attention.h` can hold
 const LARGEST_KEY: usize = 1024;
+/// The same where each row of a table fades on its own
+const LARGEST_EACH: usize = 128;
 
 /// For kernels that work with any number of threads.
 const BLOCK: Block = Block::new(256);
@@ -1015,6 +1017,12 @@ impl Backend for Cuda {
                 FLOATS,
                 has("linear_attention"),
             ),
+            KernelInfo::new(
+                "selective_scan_each",
+                "portable",
+                FLOATS,
+                has("linear_attention"),
+            ),
         ]
     }
 
@@ -1207,6 +1215,16 @@ impl Backend for Cuda {
             value
         ];
         unsafe { self.spread("elementwise", &name, count, args) }
+    }
+
+    fn round_rows(&self, x: View<'_>, out: View<'_>) -> Result<()> {
+        let (rows, dim) = rows(x);
+        let name = format!("nn_round_rows_{}", suffix(x.dtype));
+        let args = args![address(x)?, address(out)?, int(dim)?];
+        unsafe {
+            self.context
+                .launch("normalize", &name, [rows, 1], BLOCK, args)
+        }
     }
 
     fn softmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
@@ -1710,7 +1728,9 @@ impl Backend for Cuda {
         let operation = match inputs.rule {
             Rule::GatedDelta => "gated_delta",
             Rule::SelectiveScan => "selective_scan",
+            Rule::SelectiveScanEach => "selective_scan_each",
         };
+        let is_each = inputs.rule == Rule::SelectiveScanEach;
         let [query, key, value] = [inputs.query, inputs.key, inputs.value];
         let (dim, value_dim) = (key.last(), value.last());
         let memory = TableMemory {
@@ -1737,16 +1757,25 @@ impl Backend for Cuda {
         // Whether everything can be read 8 values at a time
         let mut steps = shape.query.iter().chain(&shape.key);
         let is_even = is_aligned(&[memory.query, memory.key]) && steps.all(|step| step % 8 == 0);
-        let can_split = dim <= 256 && dim % 32 == 0 && is_even;
-        let kernels = [("split", can_split), ("portable", dim <= LARGEST_KEY)];
+        let can_split = dim <= 256 && dim % 32 == 0 && is_even && !is_each;
+        let largest = if is_each { LARGEST_EACH } else { LARGEST_KEY };
+        let kernels = [("split", can_split), ("portable", dim <= largest)];
         let kernel = self.choose(operation, query.dtype, policy, &kernels)?;
         let (block, split) = match kernel {
             "split" => (Block::new(dim as u32), "split_"),
             _ => (Block::new(32), ""),
         };
         let (dtype, state) = (suffix(query.dtype), suffix(inputs.state.dtype));
-        let name = format!("nn_{operation}_{split}{dtype}_{state}");
-        let grid = [sequences * value.shape()[1] * value_dim.div_ceil(32), 1];
+        // Whether there is a decay for each value of a key
+        let fades_each = inputs.decay.shape().len() == 3;
+        let each = if fades_each { "each_" } else { "" };
+        let name = format!("nn_{operation}_{each}{split}{dtype}_{state}");
+        let heads = value.shape()[1];
+        let blocks = match inputs.rule {
+            Rule::SelectiveScanEach => heads.div_ceil(32), // one thread for each head
+            _ => heads * value_dim.div_ceil(32),
+        };
+        let grid = [sequences * blocks, 1];
         let args = args![memory, shape];
         unsafe {
             self.context

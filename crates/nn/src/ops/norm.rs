@@ -67,6 +67,22 @@ pub fn layer_norm(
     normalize(Norm::Layer, "layer_norm", x, [weight, bias], eps)
 }
 
+/// Rounds each row to 8 bits: to whole steps of 1/127 of its largest absolute value.
+///
+/// The result has the same type as `x`. Models with weights of -1, 0 and 1, such as BitNet,
+/// do this to everything that goes into a layer.
+#[doc(alias = "fake_quantize")]
+pub fn round_rows(x: &Tensor) -> Result<Tensor> {
+    check_float("round_rows", x)?;
+    last("round_rows", x)?;
+    let x = x.contiguous()?;
+    let out = like(&x)?;
+    if !x.is_empty() {
+        x.device().backend().round_rows(x.view(), out.view())?;
+    }
+    Ok(out)
+}
+
 /// Turns the last dimension into probabilities that add up to 1.
 pub fn softmax(x: &Tensor) -> Result<Tensor> {
     check_float("softmax", x)?;

@@ -37,9 +37,10 @@ then multiply groups of rows by different weights. Only that part belongs here.
 
 ## What works today
 
-- **Layers:** `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`,
+- **Layers:** `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `round_rows`,
   `attention`
-- **Layers with a state of fixed size:** `gated_delta`, `selective_scan`, `causal_conv1d`
+- **Layers with a state of fixed size:** `gated_delta`, `selective_scan`,
+  `selective_scan_each`, `causal_conv1d`
 - **Joined:** `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`,
   `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates`
 - **Positions:** `rope`, `rope_interleaved`

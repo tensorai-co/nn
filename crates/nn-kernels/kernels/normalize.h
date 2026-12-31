@@ -117,6 +117,19 @@ NN_FN void softmax_eight(const T *x, T *out, int dim) {
   }
 }
 
+// Rounds to whole steps of 1/127 of the largest value.
+template <typename T>
+NN_FN void round_rows(const T *x, T *out, int dim) {
+  __shared__ float shared[256];
+  x += (int64)blockIdx.x * dim;
+  out += (int64)blockIdx.x * dim;
+  float largest = 1e-5f;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) largest = fmaxf(largest, fabsf(to_float(x[i])));
+  const float scale = 127.0f / combine(shared, largest, Max());
+  for (int i = threadIdx.x; i < dim; i += blockDim.x)
+    out[i] = from_float<T>(rintf(to_float(x[i]) * scale) / scale);
+}
+
 #define DEFINE_NORM(X, TX, W, TW)                                                             \
   NN_KERNEL nn_normalize_##X##_##W(const TX *x, const TW *weight, const TW *bias, TX *out,    \
                                    int dim, float eps, int center, Strided rows) {                         \
@@ -130,6 +143,7 @@ NN_FN void softmax_eight(const T *x, T *out, int dim) {
   DEFINE_NORM(NAME, T, f32, float)                                                     \
   DEFINE_NORM(NAME, T, f16, half_t)                                                    \
   DEFINE_NORM(NAME, T, bf16, bf16_t)                                                   \
+  NN_KERNEL nn_round_rows_##NAME(const T *x, T *out, int dim) { round_rows(x, out, dim); } \
   NN_KERNEL nn_softmax_##NAME(const T *x, T *out, int dim) { softmax(x, out, dim); } \
   NN_KERNEL nn_softmax_eight_##NAME(const T *x, T *out, int dim) { softmax_eight(x, out, dim); }
 NN_FOR_FLOATS(DEFINE)

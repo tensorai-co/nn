@@ -19,8 +19,10 @@ pub use math::{
     SwigluOptions, add, affine, clamp, div, exp, gelu, gelu_tanh, glu, masked_fill, max, mean, mul,
     relu, sigmoid, silu, softplus, sub, sum, swiglu, swiglu_with, tanh, weighted_sum, xielu,
 };
-pub use norm::{layer_norm, rms_norm, softmax};
-pub use recurrent::{causal_conv1d, causal_conv1d_silu, gated_delta, selective_scan};
+pub use norm::{layer_norm, rms_norm, round_rows, softmax};
+pub use recurrent::{
+    causal_conv1d, causal_conv1d_silu, gated_delta, selective_scan, selective_scan_each,
+};
 pub use select::{argmax, argsort, cat, embedding, gather, top_k};
 
 use nn_core::{DType, Error, Result};
