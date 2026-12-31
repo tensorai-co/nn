@@ -137,6 +137,13 @@ pub enum Unary {
     Gelu,
     /// `Gelu`, approximated with `tanh`
     GeluTanh,
+    /// `positive * x * x + x / 2` above 0, and `negative * (exp(x) - 1 - x) + x / 2` below
+    Xielu {
+        /// How much the result bends above 0
+        positive: f32,
+        /// How much the result bends below 0
+        negative: f32,
+    },
     /// The nearest value from `min` to `max`
     Clamp {
         /// The smallest result
@@ -241,7 +248,7 @@ pub struct Quantization<'a> {
     /// `F32`, `F16`, `BF16` or `F8E4M3`. The shape is that of the weight, with
     /// the last two dimensions divided by `block` and rounded up.
     pub scales: View<'a>,
-    /// `I8` or `U8`, shaped like `scales`
+    /// `I8`, `U8`, `F32`, `F16` or `BF16`, shaped like `scales`
     pub zeros: Option<View<'a>>,
     /// One more factor for the whole weight
     pub multiplier: f32,

@@ -33,6 +33,8 @@ pub fn unary(operation: Unary, x: f32) -> f32 {
             0.5 * x * (1.0 + inner.tanh())
         }
         Unary::Affine { scale, offset } => x * scale + offset,
+        Unary::Xielu { positive, .. } if x > 0.0 => positive * x * x + 0.5 * x,
+        Unary::Xielu { negative, .. } => negative * (x.exp_m1() - x) + 0.5 * x,
         // `nn` and this crate are released together, so this cannot happen.
         _ => f32::NAN,
     }

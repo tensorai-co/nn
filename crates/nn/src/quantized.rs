@@ -1,6 +1,6 @@
 use nn_core::{DType, Error, Format, Quantization, Result};
 
-use crate::Tensor;
+use crate::{Tensor, ops::check_dtype};
 
 /// The weight of [`linear`](crate::linear) or
 /// [`grouped_linear`](crate::grouped_linear).
@@ -74,7 +74,7 @@ impl Weight {
 /// `(code - zero) * scale * multiplier`.
 ///
 /// The codes stay small in memory and are turned into values while a kernel
-/// runs. This is what published FP8, NVFP4, MXFP4, INT8, AWQ and GPTQ weights
+/// runs. This is what published FP8, NVFP4, MXFP4, INT8, AWQ, GPTQ and GGUF weights
 /// need, once their codes are in the order that [`Format`] describes.
 ///
 /// ```
@@ -155,14 +155,14 @@ impl Quantized {
         Ok(quantized)
     }
 
-    /// Adds the codes that stand for 0. `zeros` is `I8` or `U8`, with one value
-    /// for each scale.
+    /// Adds the codes that stand for 0, with one value for each scale. `zeros` is `I8`
+    /// or `U8`, or a float type if 0 can be between two codes, as in GGUF files.
     pub fn with_zeros(mut self, zeros: Tensor) -> Result<Self> {
         if self.order != 0 {
             let message = "add zeros to a weight before `prepare`, not after it";
             return Err(Error::Shape(message.into()));
         }
-        let known = matches!(zeros.dtype(), DType::I8 | DType::U8);
+        let known = zeros.dtype().is_float() || matches!(zeros.dtype(), DType::I8 | DType::U8);
         check("zeros", &zeros, known)?;
         self.codes.check_device(&zeros)?;
         self.check_scales("zeros", &zeros)?;
@@ -203,6 +203,41 @@ impl Quantized {
     /// How the codes are stored.
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// The values of some rows as a plain tensor of a float type, as in
+    /// [`embedding`](crate::embedding). The weight has to be `[count, dim]` with scales
+    /// for each row, and in its usual order.
+    pub fn rows(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        check_dtype("rows", ids, DType::I32)?;
+        ids.check_device(&self.codes)?;
+        let &[_, dim] = &self.shape[..] else {
+            return Err(Error::Shape(format!("the weight is {:?}", self.shape)));
+        };
+        if self.block[0] != 1 || self.order != 0 {
+            let message = "`rows` needs scales for each row, and no `prepare`";
+            return Err(Error::Shape(message.into()));
+        }
+        let ids = ids.contiguous()?;
+        let pick = |x: &Tensor| -> Result<Tensor> {
+            let shape = vec![ids.len(), x.shape()[1]];
+            let out = Tensor::uninitialized(shape, x.dtype(), x.device())?;
+            if !out.is_empty() {
+                let backend = x.device().backend();
+                backend.embedding(ids.view(), x.view(), out.view())?;
+            }
+            Ok(out)
+        };
+        let picked = Self {
+            codes: pick(&self.codes)?,
+            scales: pick(&self.scales)?,
+            zeros: self.zeros.as_ref().map(pick).transpose()?,
+            shape: vec![ids.len(), dim],
+            ..*self
+        };
+        picked
+            .dequantize(dtype)?
+            .reshape([ids.shape(), &[dim]].concat())
     }
 
     /// All values as a plain tensor of a float type.

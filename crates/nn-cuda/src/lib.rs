@@ -271,7 +271,7 @@ struct Codes {
     block_rows: i32,
     block_columns: i32,
     scale_type: i32,
-    signed_zeros: i32,
+    zero_type: i32,
     multiplier: f32,
     order: i32,
 }
@@ -894,7 +894,7 @@ fn codes(values: View<'_>, quantization: Quantization<'_>, dim: usize) -> Result
         block_rows: int(quantization.block[0])?,
         block_columns: int(quantization.block[1])?,
         scale_type: dtype_code(quantization.scales.dtype)?,
-        signed_zeros: zeros.is_some_and(|zeros| zeros.dtype == DType::I8).into(),
+        zero_type: zeros.map_or(Ok(0), |zeros| dtype_code(zeros.dtype))?,
         multiplier: quantization.multiplier,
         order: quantization.order as i32,
     })
@@ -913,6 +913,7 @@ fn unary_code(operation: Unary) -> Result<(i32, f32, f32)> {
         Unary::GeluTanh => (7, 0.0, 0.0),
         Unary::Clamp { min, max } => (8, min, max),
         Unary::Affine { scale, offset } => (9, scale, offset),
+        Unary::Xielu { positive, negative } => (10, positive, negative),
         _ => return Err(Error::NoKernel(format!("no CUDA kernel for {operation:?}"))),
     })
 }
@@ -1250,7 +1251,11 @@ impl Backend for Cuda {
 
     fn embedding(&self, ids: View<'_>, weight: View<'_>, out: View<'_>) -> Result<()> {
         let (rows, dim) = (int(weight.shape()[0])?, int(weight.shape()[1])?);
-        let name = format!("nn_embedding_{}", suffix(weight.dtype));
+        let kind = match weight.dtype.size() {
+            1 => "bytes",
+            _ => suffix(weight.dtype),
+        };
+        let name = format!("nn_embedding_{kind}");
         let args = args![address(ids)?, address(weight)?, address(out)?, rows, dim];
         unsafe { self.each("index", &name, ids.layout.len(), args) }
     }

@@ -137,6 +137,15 @@ pub fn gelu_tanh(x: &Tensor) -> Result<Tensor> {
     unary(Unary::GeluTanh, "gelu_tanh", x)
 }
 
+/// The [xIELU](https://arxiv.org/abs/2411.13010) activation. It bends above and below 0, and
+/// its slope never stops growing.
+///
+/// Above 0, this is `positive * x * x + x / 2`, and below it is
+/// `negative * (exp(x) - 1 - x) + x / 2`. Models learn both numbers.
+pub fn xielu(x: &Tensor, positive: f32, negative: f32) -> Result<Tensor> {
+    unary(Unary::Xielu { positive, negative }, "xielu", x)
+}
+
 /// Limits every value to the range from `min` to `max`.
 pub fn clamp(x: &Tensor, min: f32, max: f32) -> Result<Tensor> {
     if min > max {

@@ -150,6 +150,17 @@ fn ties_and_order() {
 }
 
 #[test]
+fn xielu_bends_on_both_sides() {
+    for device in devices() {
+        let x =
+            Tensor::from_slice(&[-20.0_f32, -1.5, -0.001, 0.0, 0.25, 3.0], [6], &device).unwrap();
+        let found = nn::xielu(&x, 0.8, 1.1).unwrap().to_vec::<f32>().unwrap();
+        let expected = [10.9, 0.0454432, -0.0004995, 0.0, 0.175, 8.7];
+        close("xielu", &found, &expected, 1e-6);
+    }
+}
+
+#[test]
 fn empty_tensors() {
     for device in devices() {
         let x = Tensor::zeros([0, 4], DType::F32, &device).unwrap();

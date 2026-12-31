@@ -10,7 +10,6 @@
 template <int FORMAT>
 NN_FN bool is_wide(const Codes &weight) {
   const int columns = weight.block_columns, step = THREADS * 16;
-  if (weight.zeros) return false;
   if (Code<FORMAT>::BITS == 4) return weight.dim % 32 == 0 && columns == 32;
   return weight.dim % 64 == 0 && (columns >= weight.dim || (columns % 16 == 0 && step % columns == 0));
 }
@@ -30,13 +29,16 @@ NN_FN float dot_wide(const T *x, const Codes &weight, int64 group, int row, int 
   for (int start = lane * 16; start < weight.dim; start += step) {
     const uint4 all = *(const uint4 *)codes;
     const unsigned words[4] = {all.x, all.y, all.z, all.w};
-    float left[2][8], added = 0.0f;
+    float left[2][8], added = 0.0f, zeros = 0.0f;
     read_eight(x + start, left[0]);
     read_eight(x + start + 8, left[1]);
     #pragma unroll
     for (int k = 0; k < 16; k++)
       added += left[k / 8][k % 8] * Code<FORMAT>::fast_value(words[k / 4] >> (k % 4 * 8) & 255);
-    sum += added * weight.scale(at);
+    if (weight.zeros)
+      #pragma unroll
+      for (int k = 0; k < 16; k++) zeros += left[k / 8][k % 8];
+    sum += (added - weight.zero(at) * zeros) * weight.scale(at);
     codes += (int64)step * height;
     at += scale_step;
   }
@@ -51,17 +53,21 @@ NN_FN float dot_wide_4(const T *x, const Codes &weight, int64 group, int row, in
   for (int block = lane; block < weight.dim / 32; block += THREADS) {
     const uint4 all = *(const uint4 *)(weight.codes + weight.code_at<4>(group, row, block * 16));
     const bool sorted = weight.order >= ORDER_SCALES;
-    const float scale = weight.scale(sorted ? weight.scale_at(group, row, block) : scales + block);
+    const int64 at = sorted ? weight.scale_at(group, row, block) : scales + block;
+    const float scale = weight.scale(at), zero = weight.zero(at);
     const unsigned words[4] = {all.x, all.y, all.z, all.w};
-    float added = 0.0f;
+    float added = 0.0f, zeros = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; i++) {
       float left[8];
       read_eight(x + block * 32 + i * 8, left);
       #pragma unroll
       for (int k = 0; k < 8; k++) added += left[k] * Code<FORMAT>::fast_value(words[i] >> (k * 4) & 15);
+      if (weight.zeros)
+        #pragma unroll
+        for (int k = 0; k < 8; k++) zeros += left[k];
     }
-    sum += added * scale;
+    sum += (added - zero * zeros) * scale;
   }
   return sum;
 }

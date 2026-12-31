@@ -1,4 +1,6 @@
-use crate::{Error, Result, Tensor, Weight, embedding, layer_norm, linear, rms_norm};
+use crate::{
+    DType, Error, Quantized, Result, Tensor, Weight, embedding, layer_norm, linear, rms_norm,
+};
 
 /// A linear layer: a weight and an optional bias.
 #[derive(Debug, Clone)]
@@ -75,17 +77,33 @@ impl LayerNorm {
 /// An embedding table.
 #[derive(Debug, Clone)]
 pub struct Embedding {
-    weight: Tensor,
+    weight: Weight,
+    dtype: DType,
 }
 
 impl Embedding {
     /// `weight` is `[count, dim]`.
     pub fn new(weight: Tensor) -> Self {
-        Self { weight }
+        let dtype = weight.dtype();
+        Self {
+            weight: weight.into(),
+            dtype,
+        }
     }
 
-    /// Calls [`embedding`].
+    /// The same for a table that stays small. The results have the type `dtype`.
+    pub fn quantized(weight: Quantized, dtype: DType) -> Self {
+        Self {
+            weight: weight.into(),
+            dtype,
+        }
+    }
+
+    /// Calls [`embedding`] or [`Quantized::rows`].
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
-        embedding(ids, &self.weight)
+        match &self.weight {
+            Weight::Dense(weight) => embedding(ids, weight),
+            Weight::Quantized(weight) => weight.rows(ids, self.dtype),
+        }
     }
 }

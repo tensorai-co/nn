@@ -23,10 +23,10 @@ enum { ORDER_ROWS, ORDER_CODES, ORDER_SCALES, ORDER_POWERS };
 struct Codes {
   const unsigned char *codes;
   const void *scales;
-  const unsigned char *zeros;  // or null
+  const void *zeros;  // or null
   int rows, dim;                // of each matrix
   int block_rows, block_columns;
-  int scale_type, signed_zeros;
+  int scale_type, zero_type;
   float multiplier;
   int order;
 
@@ -66,7 +66,9 @@ struct Codes {
   NN_FN float scale_from(unsigned bits) const { return load_float(&bits, 0, scale_type) * multiplier; }
   NN_FN float zero(int64 at) const {
     if (!zeros) return 0.0f;
-    return signed_zeros ? (float)((const signed char *)zeros)[at] : (float)zeros[at];
+    if (zero_type == U8) return ((const unsigned char *)zeros)[at];
+    if (zero_type == I8) return ((const signed char *)zeros)[at];
+    return load_float(zeros, at, zero_type);
   }
 };
 

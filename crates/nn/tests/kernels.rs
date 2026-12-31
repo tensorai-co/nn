@@ -10,7 +10,7 @@ use nn::{
 
 type Unary = fn(&Tensor) -> Result<Tensor>;
 
-const UNARY: [(&str, Unary); 8] = [
+const UNARY: [(&str, Unary); 9] = [
     ("silu", nn::silu),
     ("sigmoid", nn::sigmoid),
     ("relu", nn::relu),
@@ -19,6 +19,7 @@ const UNARY: [(&str, Unary); 8] = [
     ("softplus", nn::softplus),
     ("gelu", nn::gelu),
     ("gelu_tanh", nn::gelu_tanh),
+    ("xielu", |x| nn::xielu(x, 0.8, 1.1)),
 ];
 const FLOATS: [DType; 3] = [DType::F32, DType::F16, DType::BF16];
 
@@ -156,6 +157,15 @@ fn quantized(
     let scales = Tensor::from_slice(&scales, scale_shape.clone(), device)?.cast(scale_type)?;
     let weight = Quantized::new(format, codes, scales, block)?.with_multiplier(0.25);
     let zeros: Vec<u8> = (0..count).map(|_| random.below(16) as u8).collect();
+    if matches!(
+        (format, block),
+        (Format::U4, [1, 32]) | (Format::U8, [1, 16])
+    ) {
+        // As in GGUF files
+        let zeros: Vec<_> = zeros.iter().map(|&zero| f32::from(zero) * 0.7).collect();
+        let zeros = Tensor::from_slice(&zeros, scale_shape, device)?.cast(DType::F16)?;
+        return weight.with_zeros(zeros);
+    }
     match format {
         Format::U4 | Format::U8 => {
             weight.with_zeros(Tensor::from_slice(&zeros, scale_shape, device)?)
@@ -178,6 +188,9 @@ fn quantized_weights() {
         (U8, [1, 64], DType::F16),
         (I4, [1, 128], DType::F32),
         (U4, [1, 32], DType::F16),
+        (U4, [1, 64], DType::F16),
+        (U8, [1, 16], DType::F16),
+        (I8, [1, 32], DType::F16),
         (F4E2M1, [1, 16], DType::F8E4M3),
         (F4E2M1, [1, 32], DType::BF16),
         (I4, [1, 32], DType::F16),
@@ -232,6 +245,20 @@ fn quantized_weights() {
                         &picks([count, 3], groups, device)?,
                     )
                 });
+                if block[0] == 1 {
+                    compare("dequantize", dtype, tolerance(dtype), &label, |device| {
+                        let weight = quantized(format, &[rows, dim], block, scale_type, device)?;
+                        let ids: Vec<i32> = (0..count).map(|i| (i * 5 % rows) as i32).collect();
+                        let ids = Tensor::from_slice(&ids, [1, count], device)?;
+                        let picked = weight.rows(&ids, dtype)?;
+                        let all = nn::embedding(&ids, &weight.dequantize(dtype)?)?;
+                        assert_eq!(
+                            picked.cast(DType::F32)?.to_vec::<f32>()?,
+                            all.cast(DType::F32)?.to_vec::<f32>()?
+                        );
+                        Ok(picked)
+                    });
+                }
                 // The order of a prepared weight must not change the values.
                 compare("grouped_linear", dtype, limit, &label, |device| {
                     let shape = [groups, rows, dim];

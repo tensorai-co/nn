@@ -46,7 +46,7 @@ then multiply groups of rows by different weights. Only that part belongs here.
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
   `sum`, `mean`, `max`, `weighted_sum`, `softmax`
 - **Activations:** `silu`, `glu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,
-  `tanh`, `softplus`
+  `tanh`, `softplus`, `xielu`
 - **Selection:** `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat`
 - **Tensors:** `reshape`, `transpose`, `slice`, `copy_from`, `index_copy`, `cast`
 - **Without waiting:** small copies to the GPU don't wait for it, and
@@ -95,9 +95,9 @@ order, so its results are already in the right places.
       to another. Today a copy goes through main memory.
 - [ ] **Building blocks for sampling:** `sort`, `cumsum`, `log_softmax` and random
       numbers. The rules, such as temperature and top-p, stay out.
-- [ ] **GGUF weight types**, such as `Q8_0` and `Q4_K`. 43% of downloads are GGUF
-      files, mostly for running models on one's own computer. Reading the files
-      belongs in `gguf`. Only the math belongs here.
+- [x] **GGUF weight types**, such as `Q8_0` and `Q4_K`. All of them are blocks of 16 or
+      32 codes with a scale and a zero, which can be between two codes. Reading the
+      files belongs in `gguf`, and sorting their bits in `llm`.
 - [ ] **FP8 cache:** `attention` with keys and values stored in 8 bits.
 
 ## Speed
