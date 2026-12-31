@@ -565,18 +565,25 @@ impl Backend for Cpu {
         out: View<'_>,
     ) -> Result<()> {
         let [_, heads, length, dim] = ops::four(x);
-        let batches = positions.shape()[0];
+        let (directions, pairs) = (frequencies.shape()[0], frequencies.last());
+        let batches = if directions > 1 {
+            1
+        } else {
+            positions.shape()[0]
+        };
         let mut values = load_f32(x)?;
         let (positions, frequencies) = (load_i32(positions)?, load_f32(frequencies)?);
         values.par_chunks_mut(dim).enumerate().for_each(|(i, row)| {
             let batch = i / (heads * length) % batches;
-            let position = positions[batch * length + i % length] as f32;
-            for (i, frequency) in frequencies.iter().enumerate() {
+            let place = batch * length + i % length;
+            let position = |direction| positions[direction * length + place] as f32;
+            for i in 0..pairs {
                 let (a, b) = match interleaved {
                     true => (2 * i, 2 * i + 1),
-                    false => (i, i + frequencies.len()),
+                    false => (i, i + pairs),
                 };
-                let (sin, cos) = (position * frequency).sin_cos();
+                let angle = |direction| position(direction) * frequencies[direction * pairs + i];
+                let (sin, cos) = (0..directions).map(angle).sum::<f32>().sin_cos();
                 (row[a], row[b]) = (row[a] * cos - row[b] * sin, row[b] * cos + row[a] * sin);
             }
         });

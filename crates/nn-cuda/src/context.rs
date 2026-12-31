@@ -155,7 +155,8 @@ impl Context {
     }
 
     /// Gives unused memory back to the driver.
-    fn empty_pool(&self) -> Result<()> {
+    pub fn empty_pool(&self) -> Result<()> {
+        self.enter()?;
         // Queued work may still use the blocks.
         self.wait()?;
         for address in std::mem::take(&mut *lock(&self.pool))

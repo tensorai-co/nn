@@ -77,3 +77,19 @@ fn copies_of_any_size_arrive() {
         }
     }
 }
+
+#[test]
+fn unused_memory_can_be_given_back() {
+    const SIZE: usize = 1 << 29;
+    for device in devices() {
+        let large = Tensor::zeros([SIZE], DType::U8, &device).unwrap();
+        device.synchronize().unwrap();
+        let used = device.memory().unwrap();
+        drop(large);
+        device.release_memory().unwrap();
+        if let (Some(used), Some(after)) = (used, device.memory().unwrap()) {
+            // Other tests run at the same time, but they are small.
+            assert!(after.free > used.free + SIZE / 2, "{used:?} {after:?}");
+        }
+    }
+}

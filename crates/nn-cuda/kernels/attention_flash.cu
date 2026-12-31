@@ -78,13 +78,15 @@ NN_FN void softmax(float (&score)[GROUPS][COLUMNS][4], Result<DIM, GROUPS> &resu
   }
 }
 
-// DIM is the size of the queries and keys, and VALUES that of the values.
+// DIM is the size of the queries and keys, and VALUES that of the values. The instruction
+// needs multiples of 16, so other sizes get zeros at the end.
 template <int DIM, int VALUES, int ROWS, int KEYS, bool PAGED, typename T>
 NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *sums, float2 *stats,
                  int part_keys) {
   extern __shared__ __align__(16) unsigned char shared[];
-  typedef T Row[DIM];
-  typedef T Value[VALUES];
+  const int DEPTH = (DIM + 15) / 16 * 16, WIDTH = (VALUES + 15) / 16 * 16;
+  typedef T Row[DEPTH];
+  typedef T Value[WIDTH];
   Row *q = (Row *)shared, *k = q + ROWS;
   Value *v = (Value *)(k + KEYS);
 
@@ -112,7 +114,7 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
   if (begin < end) start_cache(k, key, s.key[2], begin, DIM);
   end_copies();
 
-  Result<VALUES, GROUPS> result = {};
+  Result<WIDTH, GROUPS> result = {};
 #pragma unroll
   for (int g = 0; g < GROUPS; g++) result.max[g][0] = result.max[g][1] = NONE;
 
@@ -125,7 +127,7 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
     float score[GROUPS][COLUMNS][4] = {};
     if (active) {
 #pragma unroll
-      for (int d = 0; d < DIM; d += 16) {
+      for (int d = 0; d < DEPTH; d += 16) {
         unsigned a[GROUPS][4], b[KEYS / 16][4];
 #pragma unroll
         for (int g = 0; g < GROUPS; g++) load_left(a[g], q, warp_row + g * 16, d);
@@ -179,7 +181,7 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
         }
       }
 #pragma unroll
-      for (int d = 0; d < VALUES; d += 16) {
+      for (int d = 0; d < WIDTH; d += 16) {
         unsigned b[4];
         load_right_flipped(b, v, j * 16, d);
 #pragma unroll
@@ -252,6 +254,7 @@ NN_FN void join(const AttentionMemory<T> &m, const AttentionShape &s, const floa
 #define DEFINE(NAME, T)                                                                       \
   DEFINE_DIM(NAME, T, 32, 32, 128, 64)                                                        \
   DEFINE_DIM(NAME, T, 64, 64, 128, 64)                                                        \
+  DEFINE_DIM(NAME, T, 72, 72, 128, 64)                                                        \
   DEFINE_DIM(NAME, T, 80, 80, 128, 64)                                                        \
   DEFINE_DIM(NAME, T, 96, 96, 128, 64)                                                        \
   DEFINE_DIM(NAME, T, 128, 128, 64, 64)                                                       \

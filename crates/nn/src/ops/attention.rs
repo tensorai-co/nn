@@ -21,6 +21,10 @@ pub fn rope_frequencies(head_dim: usize, base: f32, device: &Device) -> Result<T
 /// With `n` frequencies, value `i` is rotated together with value `i + n`.
 /// This is the order that most Hugging Face models use. If `2 * n` is less
 /// than `head_dim`, the values after that stay the same.
+///
+/// Things such as the parts of a picture have a position in each of several directions.
+/// Then `positions` is `[directions, length]` and `frequencies` is `[directions, n]`. The
+/// angle of a pair is the sum over all directions.
 #[doc(alias = "rotary_embedding")]
 pub fn rope(x: &Tensor, positions: &Tensor, frequencies: &Tensor) -> Result<Tensor> {
     rotate(x, positions, frequencies, false)
@@ -46,7 +50,21 @@ fn rotate(
     x.check_device(positions)?;
     x.check_device(frequencies)?;
     let [batch, _, length, dim] = four(x)?;
+    let frequencies = frequencies.contiguous()?;
+    let (directions, pairs) = match *frequencies.shape() {
+        [pairs] => (1, pairs),
+        [directions, pairs] => (directions, pairs),
+        _ => return shape_error(format!("frequencies are {:?}", frequencies.shape())),
+    };
     let positions = match positions.shape() {
+        shape if frequencies.shape().len() == 2 => {
+            if shape != [directions, length] || directions == 0 {
+                return shape_error(format!(
+                    "positions are {shape:?}, expected [{directions}, {length}]"
+                ));
+            }
+            positions.contiguous()?
+        }
         &[size] if size == length => positions.contiguous()?.reshape([1, length])?,
         &[b, size] if (b == 1 || b == batch) && size == length => positions.contiguous()?,
         shape => {
@@ -54,9 +72,6 @@ fn rotate(
                 "positions are {shape:?}, expected [{length}] or [{batch}, {length}]"
             ));
         }
-    };
-    let &[pairs] = frequencies.shape() else {
-        return shape_error(format!("frequencies are {:?}", frequencies.shape()));
     };
     if dim % 2 != 0 || pairs == 0 || 2 * pairs > dim {
         return shape_error(format!(
@@ -70,7 +85,7 @@ fn rotate(
     } else {
         x.contiguous()?
     };
-    let frequencies = frequencies.contiguous()?;
+    let frequencies = frequencies.reshape([directions, pairs])?;
     let out = like(&x)?;
     if !x.is_empty() {
         x.device().backend().rope(

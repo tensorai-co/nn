@@ -1,7 +1,8 @@
 #include "gpu.h"
 
 // x is [batch, heads, length, dim] with any strides between its rows. The
-// first 2 * `pairs` values of each row turn, and the rest are copied.
+// first 2 * `pairs` values of each row turn, and the rest are copied. With several
+// directions, `positions` has a row for each of them, and so has `frequencies`.
 struct RopeShape {
   int64 strides[3];
   int positions;  // 1, or as many as batches
@@ -10,6 +11,8 @@ struct RopeShape {
   int half;
   int pairs;
   int interleaved;
+  int directions;
+  int unused;
 };
 
 #define DEFINE(NAME, T)                                                                     \
@@ -29,9 +32,13 @@ struct RopeShape {
         to[second] = from[second];                                                          \
         continue;                                                                           \
       }                                                                                     \
-      const int position = positions[batch % s.positions * s.length + length];              \
+      const int place = batch % s.positions * s.length + length;                            \
+      float angle = positions[place] * frequencies[at];                                     \
+      for (int k = 1; k < s.directions; k++) {                                              \
+        angle += positions[place + k * s.length] * frequencies[at + k * s.pairs];           \
+      }                                                                                     \
       float sin, cos;                                                                       \
-      sincosf(position * frequencies[at], &sin, &cos);                                      \
+      sincosf(angle, &sin, &cos);                                                           \
       const float a = to_float(from[first]), b = to_float(from[second]);                    \
       to[first] = from_float<T>(a * cos - b * sin);                                         \
       to[second] = from_float<T>(b * cos + a * sin);                                        \

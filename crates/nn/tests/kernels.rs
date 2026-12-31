@@ -342,6 +342,7 @@ fn attention() {
         [2, 2, 2, 100, 257, 96],
         [1, 4, 4, 1, 500, 128],
         [1, 2, 1, 70, 70, 256],
+        [1, 2, 2, 20, 70, 72],
         [1, 2, 2, 20, 70, 80],
         [1, 2, 2, 20, 70, 160],
         [1, 2, 2, 20, 70, 192],
@@ -1033,6 +1034,17 @@ fn everything_else() {
                 let positions = Tensor::from_slice(&positions, [shape[1]], x.device())?;
                 let few = nn::rope_frequencies(dim.div_ceil(4) * 2, 1e4, x.device())?;
                 nn::rope_interleaved(&x.transpose(1, 2)?, &positions, &few)
+            });
+            check("rope in directions", &|x| {
+                let positions: Vec<i32> = (0..3 * shape[2] as i32).map(|i| i * 7 % 31).collect();
+                let positions = Tensor::from_slice(&positions, [3, shape[2]], x.device())?;
+                let speeds = nn::rope_frequencies(dim, 1e4, x.device())?.to_vec::<f32>()?;
+                let own = |i: usize| if i / speeds.len() == i % 3 { 1.0 } else { 0.0 };
+                let speeds: Vec<_> = (0..3 * speeds.len())
+                    .map(|i| speeds[i % speeds.len()] * own(i))
+                    .collect();
+                let speeds = Tensor::from_slice(&speeds, [3, dim / 2], x.device())?;
+                nn::rope(x, &positions, &speeds)
             });
             check("embedding", &|x| {
                 let table = x.reshape([shape[0] * shape[1] * shape[2], dim])?;

@@ -102,6 +102,9 @@ the text gets: `gated_delta`, `selective_scan` and `selective_scan_each` keep a 
 each head, and `causal_conv1d` the last few positions. `Pages` also says which of these states belongs to
 which sequence.
 
+Tokens usually count their positions one by one. The parts of a picture can have a row and a
+column instead: `rope` takes positions in several directions, and so does `Pages::with_positions`.
+
 ## Quantized weights
 
 Many models are published with weights of 8 or 4 bits. `linear` and

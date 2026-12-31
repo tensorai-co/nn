@@ -462,6 +462,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn start_read(&self, buffer: &Buffer, offset: usize, bytes: usize) -> Result<Box<dyn Reading>>;
     /// Free and total memory in bytes, if this device has its own.
     fn memory(&self) -> Result<Option<(usize, usize)>>;
+    /// Gives memory back that was kept to use it again.
+    fn release_memory(&self) -> Result<()> {
+        Ok(())
+    }
     /// Waits for all queued work.
     fn synchronize(&self) -> Result<()>;
 
@@ -542,8 +546,11 @@ pub trait Backend: Send + Sync + fmt::Debug {
         out: View<'_>,
     ) -> Result<()>;
     /// `x` is `[batch, heads, length, head_dim]`. Only its last dimension is
-    /// packed. `positions` is `I32` and `[1 or batch, length]`. `frequencies` is `F32`, with one value for each
-    /// pair. Values after the last pair stay the same.
+    /// packed. `positions` is `I32` and `[1 or batch, length]`. `frequencies` is `F32` and
+    /// `[directions, pairs]`. Values after the last pair stay the same.
+    ///
+    /// With more than one direction, `positions` is `[directions, length]`, and the angle is
+    /// the sum over all of them.
     ///
     /// Pairs are neighbors if `interleaved`. Otherwise the first half of the
     /// rotated values pairs with the second half.

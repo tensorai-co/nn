@@ -1,4 +1,4 @@
-use nn_core::{Error, Result};
+use nn_core::{DType, Error, Result};
 
 use crate::{Device, Tensor};
 
@@ -150,6 +150,23 @@ impl Pages {
         &self.positions
     }
 
+    /// Replaces [`positions`](Self::positions), for sequences that don't count them one by
+    /// one. It is `[new positions]`, or `[directions, new positions]` for a [`rope`](crate::rope)
+    /// with several directions.
+    pub fn with_positions(mut self, positions: Tensor) -> Result<Self> {
+        let length = self.slots.len();
+        if positions.dtype() != DType::I32 || positions.shape().last() != Some(&length) {
+            return Err(Error::Shape(format!(
+                "the positions are {:?} as {}, but {length} are new",
+                positions.shape(),
+                positions.dtype()
+            )));
+        }
+        self.slots.check_device(&positions)?;
+        self.positions = positions;
+        Ok(self)
+    }
+
     /// `I32`: where each new key and value belongs in the cache, for
     /// [`Tensor::index_copy`].
     pub fn slots(&self) -> &Tensor {
@@ -157,13 +174,13 @@ impl Pages {
     }
 
     pub(crate) fn check(&self, batch: usize, length: usize, cache: usize) -> Result<()> {
-        if batch == 1 && length == self.positions.len() && cache >= self.needed {
+        if batch == 1 && length == self.slots.len() && cache >= self.needed {
             return Ok(());
         }
         Err(Error::Shape(format!(
             "the pages have {} new positions and need a cache of {}; got a batch of {batch}, \
              {length} queries and a cache of {cache}",
-            self.positions.len(),
+            self.slots.len(),
             self.needed
         )))
     }
@@ -174,13 +191,13 @@ impl Pages {
             let message = "two sequences have the same `state`, but each needs its own";
             return Err(Error::Shape(message.into()));
         };
-        if length == self.positions.len() && slots >= needed {
+        if length == self.slots.len() && slots >= needed {
             return Ok(());
         }
         Err(Error::Shape(format!(
             "the pages have {} new positions and need {needed} states; got {length} rows and \
              {slots} states",
-            self.positions.len()
+            self.slots.len()
         )))
     }
 

@@ -30,6 +30,7 @@ const HALVES: &[DType] = &[DType::F16, DType::BF16];
 const FLASH: &[(usize, usize, usize, usize)] = &[
     (32, 32, 128, 64),
     (64, 64, 128, 64),
+    (72, 72, 128, 64),
     (80, 80, 128, 64),
     (96, 96, 128, 64),
     (128, 128, 64, 64),
@@ -188,6 +189,8 @@ struct RopeShape {
     half: i32,
     pairs: i32,
     interleaved: i32,
+    directions: i32,
+    unused: i32,
 }
 
 /// `HeadsShape` in `joined.h`
@@ -1054,6 +1057,10 @@ impl Backend for Cuda {
         self.context.memory().map(Some)
     }
 
+    fn release_memory(&self) -> Result<()> {
+        self.context.empty_pool()
+    }
+
     fn synchronize(&self) -> Result<()> {
         self.context.wait()
     }
@@ -1501,16 +1508,24 @@ impl Backend for Cuda {
         let mut name = format!("nn_rope_{}", suffix(x.dtype));
         let (from, to) = (address(x)?, address(out)?);
         let stride = |i: usize| x.layout.strides[i] as i64;
+        let directions = frequencies.shape()[0];
+        let is_flat = directions == 1;
         let mut shape = RopeShape {
             strides: [stride(0), stride(1), stride(2)],
-            positions: int(positions.shape()[0])?,
+            positions: if is_flat {
+                int(positions.shape()[0])?
+            } else {
+                1
+            },
             heads: int(x.shape()[1])?,
             length: int(x.shape()[2])?,
             half: int(x.last() / 2)?,
             pairs: int(frequencies.last())?,
             interleaved: interleaved.into(),
+            directions: int(directions)?,
+            unused: 0,
         };
-        let is_simple = !interleaved && shape.pairs == shape.half && shape.half % 8 == 0;
+        let is_simple = is_flat && !interleaved && shape.pairs == shape.half && shape.half % 8 == 0;
         let is_multiple = shape.strides.iter().all(|stride| stride % 8 == 0);
         if is_simple && is_multiple && is_aligned(&[from, to]) {
             count /= 8;
@@ -1630,9 +1645,11 @@ impl Backend for Cuda {
         let (sums, stats) = (place(&sums), place(&stats));
         let name = format!("nn_attention_flash_{paging}{dtype}_{dim}_{value_dim}");
         let args = args![memory, shape, sums, stats, int(part_keys)?];
+        // The kernel fills up both sizes.
+        let [depth, width] = [dim, value_dim].map(|size| size.next_multiple_of(16));
         let block = Block {
             threads: 128,
-            shared: ((tile_rows * dim + tile_keys * (dim + value_dim)) * 2) as u32,
+            shared: ((tile_rows * depth + tile_keys * (depth + width)) * 2) as u32,
         };
         let module = "attention_flash";
         unsafe {

@@ -43,7 +43,8 @@ then multiply groups of rows by different weights. Only that part belongs here.
   `selective_scan_each`, `causal_conv1d`
 - **Joined:** `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`,
   `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates`
-- **Positions:** `rope`, `rope_interleaved`
+- **Positions:** `rope`, `rope_interleaved`, also with several directions, such as the rows and
+  columns of a picture
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
   `sum`, `mean`, `max`, `weighted_sum`, `softmax`
 - **Activations:** `silu`, `glu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`,

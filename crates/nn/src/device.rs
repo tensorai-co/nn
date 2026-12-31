@@ -81,10 +81,16 @@ impl Device {
     /// The memory of this device, or `None` if it uses main memory.
     ///
     /// `nn` keeps memory that it does not need anymore, to use it again. That
-    /// memory is not free.
+    /// memory is not free until [`release_memory`](Self::release_memory).
     pub fn memory(&self) -> Result<Option<Memory>> {
         let memory = self.backend.memory()?;
         Ok(memory.map(|(free, total)| Memory { free, total }))
+    }
+
+    /// Gives memory back that was only kept to use it again, for example after a large model
+    /// was dropped. Without this, it is given back when an allocation would fail.
+    pub fn release_memory(&self) -> Result<()> {
+        self.backend.release_memory()
     }
 
     /// Waits until all queued work is done.
