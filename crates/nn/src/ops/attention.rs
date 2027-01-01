@@ -105,15 +105,23 @@ fn rotate(
 pub struct AttentionOptions {
     /// Whether each position sees only itself and earlier ones
     pub causal: bool,
+    /// Whether this is so even for a sequence in [`pages`](Self::pages) that
+    /// [sees ahead](crate::Sequence::sees_ahead). Some models look ahead only in a few layers.
+    pub only_past: bool,
     /// `Bool`, `true` where a query position may see a key position
     pub mask: Option<Tensor>,
     /// How many of the last positions each one sees, itself included; the
-    /// default is all of them
+    /// default is all of them. Later ones do not count, if it sees any.
     pub window: Option<usize>,
     /// One more score for each head, for attention that goes nowhere
     pub sink: Option<Tensor>,
     /// Multiplies the scores; the default is `1 / sqrt(head_dim)`
     pub scale: Option<f32>,
+    /// Keeps the scores between `-limit` and `limit`, with `limit * tanh(score / limit)`. It
+    /// must be above 0.
+    pub limit: Option<f32>,
+    /// What to add to the score of a key, by how far it is before the query
+    pub bias: Option<Tensor>,
     /// Where the keys of each sequence are, if they share one cache
     pub pages: Option<Pages>,
 }
@@ -128,6 +136,13 @@ impl AttentionOptions {
     #[must_use]
     pub fn causal(mut self, causal: bool) -> Self {
         self.causal = causal;
+        self
+    }
+
+    /// Sets [`only_past`](Self::only_past).
+    #[must_use]
+    pub fn only_past(mut self, only_past: bool) -> Self {
+        self.only_past = only_past;
         self
     }
 
@@ -169,6 +184,27 @@ impl AttentionOptions {
         self.scale = Some(scale);
         self
     }
+
+    /// Sets [`limit`](Self::limit).
+    #[doc(alias = "softcap")]
+    #[must_use]
+    pub fn limit(mut self, limit: f32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Sets [`bias`](Self::bias). This needs `causal`.
+    ///
+    /// It is `[batch, heads, length, distances]`, and has the type of the query. The first
+    /// value of a row is for the key at the position of the query itself, the next one for the
+    /// key before it, and so on. Keys that are further away get nothing. It is added after
+    /// [`scale`](Self::scale) and [`limit`](Self::limit).
+    #[doc(alias = "relative position bias")]
+    #[must_use]
+    pub fn bias(mut self, bias: Tensor) -> Self {
+        self.bias = Some(bias);
+        self
+    }
 }
 
 /// Scaled dot-product attention.
@@ -196,10 +232,8 @@ pub fn attention(
     options: &AttentionOptions,
 ) -> Result<Tensor> {
     check_float("attention", query)?;
-    for x in [Some(key), Some(value), options.sink.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    let others = [options.sink.as_ref(), options.bias.as_ref()];
+    for x in [key, value].into_iter().chain(others.into_iter().flatten()) {
         check_dtype("attention", x, query.dtype())?;
         query.check_device(x)?;
     }
@@ -235,6 +269,26 @@ pub fn attention(
     if options.window == Some(0) || (options.window.is_some() && !options.causal) {
         return shape_error("a window needs `causal` and at least one position".into());
     }
+    if options
+        .limit
+        .is_some_and(|limit| !(limit > 0.0 && limit.is_finite()))
+    {
+        return shape_error("the limit of the scores must be above 0".into());
+    }
+    let bias = match &options.bias {
+        None => None,
+        Some(bias) => {
+            let shape = bias.shape();
+            if !options.causal || shape.len() != 4 || shape[..3] != [batch, heads, length] {
+                return shape_error(format!(
+                    "the bias is {shape:?}, expected [{batch}, {heads}, {length}, distances] \
+                     and `causal`"
+                ));
+            }
+            // With no distances there is nothing to add.
+            Some(bias.contiguous()?).filter(|bias| !bias.is_empty())
+        }
+    };
     let mask = match &options.mask {
         None => None,
         Some(mask) => {
@@ -280,8 +334,11 @@ pub fn attention(
             mask: mask.as_ref().map(Tensor::view),
             sink: sink.as_ref().map(Tensor::view),
             causal: options.causal,
+            only_past: options.only_past,
             window: options.window,
             scale: options.scale.unwrap_or_else(|| (dim as f32).sqrt().recip()),
+            limit: options.limit,
+            bias: bias.as_ref().map(Tensor::view),
             pages: options.pages.as_ref().map(Pages::view),
         };
         let device = query.device();

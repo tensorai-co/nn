@@ -501,10 +501,21 @@ fn attention_options() {
     let mut ran = Vec::new();
     for dtype in FLOATS {
         for [heads, key_heads, length, key_length, dim, value_dim, window] in sizes {
-            for (windowed, sink) in [(true, 0), (false, 1), (true, 3), (false, 0)] {
+            let kinds = [
+                (true, 0, None, 0),
+                (false, 1, None, 0),
+                (true, 3, None, 0),
+                (false, 0, None, 0),
+                (false, 0, Some(0.7), 0),
+                (true, 1, Some(5.0), 0),
+                (false, 0, None, 50),
+                (true, 3, Some(5.0), 200),
+            ];
+            for (windowed, sink, limit, distances) in kinds {
                 let label = format!(
                     "attention {heads}/{key_heads}x{length}/{key_length}x{dim}/{value_dim}, \
-                     window {window} {windowed}, sink {sink}"
+                     window {window} {windowed}, sink {sink}, limit {limit:?}, \
+                     {distances} distances"
                 );
                 ran.extend(compare(
                     "attention",
@@ -516,6 +527,7 @@ fn attention_options() {
                         let k = random(&[2, key_heads, key_length, dim], dtype, 2, device)?;
                         let v = random(&[2, key_heads, key_length, value_dim], dtype, 3, device)?;
                         let mut options = AttentionOptions::new().causal(true);
+                        options.limit = limit;
                         if windowed {
                             options = options.window(window);
                         }
@@ -526,6 +538,10 @@ fn attention_options() {
                         if sink > 0 {
                             let sink = nn::affine(&random(shape, dtype, 4, device)?, 3.0, 0.0)?;
                             options = options.sink(sink);
+                        }
+                        if distances > 0 {
+                            let shape = [2, heads, length, distances];
+                            options = options.bias(random(&shape, dtype, 5, device)?);
                         }
                         nn::attention(&q, &k, &v, &options)
                     },
@@ -568,16 +584,27 @@ fn attention_with_pages() {
         }
         let sequences: Vec<Sequence> = lengths
             .iter()
-            .map(|&(cached, new)| Sequence {
+            .enumerate()
+            .map(|(i, &(cached, new))| Sequence {
                 pages: free.split_off(free.len() - count(cached + new)),
                 cached,
                 new,
                 state: 0,
+                sees_ahead: i % 2 == 1,
             })
             .collect();
         for dtype in FLOATS {
-            for window in [None, Some(100)] {
-                let label = format!("pages of {page_length}, {heads}/2 heads of {dim}, {window:?}");
+            for (window, limit, distances) in [
+                (None, None, 0),
+                (Some(100), None, 0),
+                (None, Some(0.7), 0),
+                (Some(100), None, 100),
+                (None, None, 70),
+            ] {
+                let label = format!(
+                    "pages of {page_length}, {heads}/2 heads of {dim}, {window:?}, {limit:?}, \
+                     {distances} distances"
+                );
                 ran.extend(compare(
                     "attention",
                     dtype,
@@ -596,6 +623,11 @@ fn attention_with_pages() {
                         let mut options =
                             AttentionOptions::new().causal(true).pages(pages).sink(sink);
                         options.window = window;
+                        options.limit = limit;
+                        if distances > 0 {
+                            let shape = [1, heads, new, distances];
+                            options = options.bias(random(&shape, dtype, 6, device)?);
+                        }
                         nn::attention(&q, &k, &v, &options)
                     },
                 ));
@@ -617,6 +649,7 @@ fn with_states(lengths: &[(usize, usize)], device: &Device) -> Result<Pages> {
             cached,
             new,
             state: slots - 1 - i,
+            sees_ahead: false,
         })
         .collect();
     Pages::new(1000, &sequences, device)

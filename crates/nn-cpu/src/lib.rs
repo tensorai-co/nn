@@ -593,6 +593,7 @@ impl Backend for Cpu {
     fn attention(&self, _: KernelPolicy, inputs: Attention<'_>, out: View<'_>) -> Result<()> {
         let mask = inputs.mask.map(load_f32).transpose()?;
         let sink = inputs.sink.map(load_f32).transpose()?;
+        let bias = inputs.bias.map(load_f32).transpose()?;
         let Some(pages) = inputs.pages else {
             let values = ops::attention(
                 &inputs,
@@ -600,6 +601,7 @@ impl Backend for Cpu {
                 [inputs.query, inputs.key, inputs.value].map(load_f32),
                 mask.as_deref(),
                 sink.as_deref(),
+                bias.as_deref(),
             )?;
             return store_f32(out, &values);
         };
@@ -631,14 +633,23 @@ impl Backend for Cpu {
                 Ok(all)
             };
             let part = |view: View<'_>| view.layout.slice(2, first..first + rows);
-            let (query, sink) = (part(inputs.query), inputs.sink.map(part));
+            let query = part(inputs.query);
             let query = View {
                 layout: &query,
                 ..inputs.query
             };
-            let sink = match (&sink, inputs.sink) {
-                (Some(layout), Some(sink)) => Some(load_f32(View { layout, ..sink })?),
-                _ => None,
+            let of_rows = |all: Option<View<'_>>| -> Result<Option<Vec<f32>>> {
+                let one = |view: View<'_>| {
+                    let layout = &part(view);
+                    load_f32(View { layout, ..view })
+                };
+                all.map(one).transpose()
+            };
+            let (sink, bias) = (of_rows(inputs.sink)?, of_rows(inputs.bias)?);
+            let sees_ahead = sequence.last().is_some_and(|&value| value != 0);
+            let inputs = Attention {
+                causal: inputs.causal && (inputs.only_past || !sees_ahead),
+                ..inputs
             };
             let values = ops::attention(
                 &inputs,
@@ -646,6 +657,7 @@ impl Backend for Cpu {
                 [load_f32(query), collect(inputs.key), collect(inputs.value)],
                 None,
                 sink.as_deref(),
+                bias.as_deref(),
             )?;
             let layout = part(out);
             store_f32(

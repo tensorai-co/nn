@@ -90,12 +90,13 @@ fn main() -> nn::Result<()> {
 ```
 
 If there are fewer key heads than query heads, they are shared. This covers
-grouped-query attention. `AttentionOptions` also has a mask, a sliding window
-and a sink.
+grouped-query attention. `AttentionOptions` also has a mask, a sliding window,
+a sink, a limit for the scores and a bias by distance.
 
 To run many sequences of different lengths at once, as a server does, keep them
 in one cache that is divided into pages. `Pages` tells `attention` which pages
-belong to which sequence.
+belong to which sequence. A part of a sequence can also see ahead, as some models
+read pictures: see `Sequence::sees_ahead`.
 
 Newer models also have layers that remember something of a fixed size, however long
 the text gets: `gated_delta`, `selective_scan` and `selective_scan_each` keep a table for

@@ -254,7 +254,7 @@ fn sequences_in_pages_equal_each_one_alone() {
             pages: pages.into(),
             cached,
             new,
-            state: 0,
+            ..Sequence::default()
         };
         // Pages of 8. The first two sequences share one.
         let sequences = [
@@ -290,6 +290,54 @@ fn sequences_in_pages_equal_each_one_alone() {
     }
 }
 
+/// A picture in a text, whose parts see each other in both directions.
+#[test]
+fn a_part_of_a_sequence_can_see_ahead() {
+    const LENGTH: usize = 20;
+    let picture = 5..14;
+    for (device, window) in devices()
+        .into_iter()
+        .flat_map(|d| [(d.clone(), None), (d, Some(4))])
+    {
+        let (k, v) = (
+            random(&[1, 2, 24, 32], 1, &device),
+            random(&[1, 2, 24, 32], 2, &device),
+        );
+        let q = random(&[1, 4, LENGTH, 32], 3, &device);
+        let sequence = |places: std::ops::Range<usize>, sees_ahead| Sequence {
+            pages: vec![0, 1, 2],
+            cached: places.start,
+            new: places.len(),
+            state: 0,
+            sees_ahead,
+        };
+        let parts = [
+            sequence(0..picture.start, false),
+            sequence(picture.clone(), true),
+            sequence(picture.end..LENGTH, false),
+        ];
+        let pages = Pages::new(8, &parts, &device).unwrap();
+        let positions: Vec<i32> = (0..LENGTH as i32).collect();
+        assert_eq!(pages.positions().to_vec::<i32>().unwrap(), positions);
+        let mut options = AttentionOptions::new().causal(true).pages(pages);
+        options.window = window;
+        let y = nn::attention(&q, &k, &v, &options).unwrap();
+
+        let sees = |row: usize, key: usize| {
+            let is_near = window.is_none_or(|window| key + window > row);
+            is_near && (key <= row || picture.contains(&row) && picture.contains(&key))
+        };
+        let places = (0..LENGTH).flat_map(|row| (0..LENGTH).map(move |key| (row, key)));
+        let mask: Vec<bool> = places.map(|(row, key)| sees(row, key)).collect();
+        let mask = Tensor::from_slice(&mask, [LENGTH, LENGTH], &device).unwrap();
+        let [k, v] = [k, v].map(|x| x.slice(2, 0..LENGTH).unwrap());
+        let options = AttentionOptions::new().mask(mask);
+        let expected = nn::attention(&q, &k, &v, &options).unwrap();
+        let get = |x: &Tensor| x.to_vec::<f32>().unwrap();
+        close("picture", &get(&y), &get(&expected), 1e-5);
+    }
+}
+
 /// Runs all layers that have a state. `slots` has one for each sequence.
 fn with_states(
     inputs: &[Tensor; 6],
@@ -304,6 +352,7 @@ fn with_states(
             cached,
             new,
             state,
+            sees_ahead: false,
         })
         .collect();
     let pages = Pages::new(16, &sequences, device)?;
@@ -345,6 +394,7 @@ fn selective_scan_each_with_equal_speeds() {
             cached: 0,
             new: LENGTH,
             state: 1,
+            sees_ahead: false,
         };
         let pages = Pages::new(16, &[sequence], &device).unwrap();
         let row = |x: &Tensor| x.reshape([LENGTH, 1, 4]).unwrap();
@@ -376,6 +426,7 @@ fn gated_delta_with_equal_decays() {
             cached: 3,
             new: LENGTH,
             state: 1,
+            sees_ahead: false,
         };
         let pages = Pages::new(16, &[sequence], &device).unwrap();
         let [one, other] = [decay, each].map(|decay| {

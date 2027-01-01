@@ -43,6 +43,8 @@ then multiply groups of rows by different weights. Only that part belongs here.
   `selective_scan_each`, `causal_conv1d`
 - **Joined:** `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`,
   `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates`
+- **Attention can also have** a window, a mask, a score for going nowhere, a limit for its
+  scores, a bias by distance, and parts that see ahead, such as pictures in a text
 - **Positions:** `rope`, `rope_interleaved`, also with several directions, such as the rows and
   columns of a picture
 - **Math:** `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul`,
@@ -163,7 +165,7 @@ order, so its results are already in the right places.
 | Rules that choose keys for sparse attention | 13 | Different in each model | `llm` |
 | Latent attention as one function | 13 | `linear` and `attention` are enough, once keys and values may differ in size | `llm` |
 | A separate embedding for each layer | 4 | `embedding` already does it | `llm` |
-| Learned bias by distance, attention over earlier layers | 2 | One maker | `llm` |
+| Attention over earlier layers | 1 | One maker | `llm` |
 | Temperature, top-p, stop words | | About text, not math | `llm` |
 | Cache pages, request queues | | About serving | `llm` or `ollm` |
 | Reading weight files | | Not math | `safetensors`, `gguf` |

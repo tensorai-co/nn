@@ -29,7 +29,8 @@ NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
     if (visible) {
       score = 0.0f;
       for (int i = 0; i < s.dim; i++) score += q[i] * to_float(key[slot * s.key[2] + i]);
-      score *= s.scale;
+      score = limited(s, score * s.scale);
+      if (m.bias) score += bias_of(m, s, rows.before, end - 1 - j);
     }
     const float new_max = fmaxf(max, combine(shared, score, Max()));
     if (new_max == -INFINITY) continue;

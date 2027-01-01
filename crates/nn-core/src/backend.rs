@@ -275,10 +275,11 @@ pub struct Pages<'a> {
     /// `I32`, `[sequences, most pages]`: the pages of each sequence in order.
     /// Page `p` holds the keys from `p * page_length` on.
     pub table: View<'a>,
-    /// `I32`, `[sequences, 11]`: the first query row of each sequence, how many
+    /// `I32`, `[sequences, 12]`: the first query row of each sequence, how many
     /// query rows it has, how many keys it has, and the slot of its state. Then
     /// its first tile if the rows of each sequence are split into tiles of 2, 4,
-    /// and so on up to 128
+    /// and so on up to 128. The last one is not 0 if all of its query rows see all of its
+    /// keys, even with `causal`.
     pub sequences: View<'a>,
     /// How many tiles of 1, 2, 4, and so on up to 128 rows there are
     pub tiles: [usize; 8],
@@ -304,11 +305,18 @@ pub struct Attention<'a> {
     pub sink: Option<View<'a>>,
     /// Whether a position may only see itself and earlier ones
     pub causal: bool,
+    /// Whether that is so even for sequences in `pages` that see ahead
+    pub only_past: bool,
     /// How many of the last keys a position may see, itself included. Only if
     /// `causal`.
     pub window: Option<usize>,
     /// Multiplies the scores before the softmax
     pub scale: f32,
+    /// After that, each score becomes `limit * tanh(score / limit)`. Not that of the sink
+    pub limit: Option<f32>,
+    /// `[batch, heads, length, distances]`, packed: what to add after that to the score of the
+    /// last key a position may see, the one before it, and so on. Only if `causal`.
+    pub bias: Option<View<'a>>,
     /// With pages, `batch` is 1, `length` counts the query rows of all
     /// sequences, and `key_length` is the size of the cache. There is no mask.
     pub pages: Option<Pages<'a>>,

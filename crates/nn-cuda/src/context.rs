@@ -426,7 +426,7 @@ impl Block {
 }
 
 /// One kernel argument, stored in place. The largest one is `AttentionShape`.
-pub struct Arg(MaybeUninit<[u64; 20]>);
+pub struct Arg(MaybeUninit<[u64; 21]>);
 
 impl<T: Copy> From<T> for Arg {
     fn from(value: T) -> Self {

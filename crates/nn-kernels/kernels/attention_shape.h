@@ -8,6 +8,7 @@ struct AttentionMemory {
   T *out;
   const unsigned char *mask;  // or null
   const T *sink;              // or null
+  const T *bias;              // or null, see `bias_of`
   const int *pages;           // or null, and so is `sequences`
   const int *sequences;
 };
@@ -15,8 +16,11 @@ struct AttentionShape {
   // Steps between batches, heads and rows, which may be 0
   int64 mask[2], key[3], value[3], sink[3];
   int64 rows;  // of all batches and heads
+  // `causal` is 2 if that is so even for sequences that see ahead.
   int heads, key_heads, length, key_length, dim, value_dim, causal, window;
   float scale;
+  float limit;  // or 0, see `limited`
+  int distances;  // the columns of `bias`
   int page_length, page_columns, sequence_count;
   // How a block splits the work, see `Rows`. `tile_column` is that of `sequences`.
   int shared, tile, tile_column;
@@ -38,6 +42,7 @@ struct Rows {
   int batch, head;     // the first head
   int first;           // the first position in the sequence
   int64 before;        // the row of both, counted over all batches and heads
+  bool causal;         // whether each position sees only itself and earlier ones
   const int *pages;
 
   template <typename T>
@@ -54,6 +59,7 @@ struct Rows {
       start = sequence[0];
       length = sequence[1];
       key_length = sequence[2];
+      causal = s.causal == 2 || (s.causal && !sequence[SEES_AHEAD]);
       pages = m.pages + (int64)index * s.page_columns;
     } else {
       const int tiles = (s.length + s.tile - 1) / s.tile;
@@ -62,6 +68,7 @@ struct Rows {
       first = block % tiles * s.tile;
       length = s.length;
       key_length = s.key_length;
+      causal = s.causal;
       pages = nullptr;
     }
     count = min(s.tile, length - first) * s.shared;
@@ -86,7 +93,7 @@ struct Rows {
 
   // Position i of the sequence sees the keys from `low(i)` to before `high(i)`.
   NN_FN int high(const AttentionShape &s, int i) const {
-    return s.causal ? min(key_length, i + 1 + key_length - length) : key_length;
+    return causal ? min(key_length, i + 1 + key_length - length) : key_length;
   }
   NN_FN int low(const AttentionShape &s, int i) const {
     return s.window ? max(0, i + 1 + key_length - length - s.window) : 0;
@@ -96,6 +103,19 @@ struct Rows {
     return PAGED ? (int64)pages[i / s.page_length] * s.page_length + i % s.page_length : i;
   }
 };
+
+// A score after scaling, if they have a limit.
+NN_FN float limited(const AttentionShape &s, float score) {
+  return s.limit > 0.0f ? s.limit * tanhf(score / s.limit) : score;
+}
+
+// What to add to the score of a key that is `distance` before the last one that the row sees.
+// The row is counted over all batches and heads.
+template <typename T>
+NN_FN float bias_of(const AttentionMemory<T> &m, const AttentionShape &s, int64 row, int distance) {
+  const bool is_near = distance >= 0 && distance < s.distances;
+  return is_near ? to_float(m.bias[row * s.distances + distance]) : 0.0f;
+}
 
 // The score of the sink for a row, counted over all batches and heads.
 template <typename T>

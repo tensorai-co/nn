@@ -147,6 +147,31 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
     end_copies();
     if (!active) continue;
 
+    if (s.limit > 0.0f) {
+#pragma unroll
+      for (int g = 0; g < GROUPS; g++)
+#pragma unroll
+        for (int j = 0; j < COLUMNS; j++)
+#pragma unroll
+          for (int p = 0; p < 4; p++) score[g][j][p] = limited(s, score[g][j][p] * s.scale) / s.scale;
+    }
+
+    if (m.bias) {
+#pragma unroll
+      for (int g = 0; g < GROUPS; g++) {
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+          const int row = warp_row + g * 16 + r + p / 2 * 8;
+          if (row >= rows) continue;
+          const int last = block.high(s, block.position(s, row)) - 1;
+          const int64 place = block.row(s, row);
+#pragma unroll
+          for (int j = 0; j < COLUMNS; j++)
+            score[g][j][p] += bias_of(m, s, place, last - (start + j * 8 + c + p % 2)) / s.scale;
+        }
+      }
+    }
+
     // Only the first and last few groups need this, unless there is a mask.
     if (start < free_from || start + KEYS > free_to) {
 #pragma unroll

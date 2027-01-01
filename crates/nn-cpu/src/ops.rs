@@ -157,7 +157,9 @@ pub fn attention(
     [query, key, value]: [Result<Vec<f32>>; 3],
     mask: Option<&[f32]>,
     sink: Option<&[f32]>,
+    bias: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
+    let distances = inputs.bias.map_or(0, |bias| bias.last());
     let (query, key, value) = (query?, key?, value?);
     let (key_heads, value_dim) = (inputs.key.shape()[1], inputs.value.last());
     let key_length = key.len() / (batch * key_heads * dim);
@@ -168,17 +170,22 @@ pub fn attention(
             let (head, row) = (i / length % heads, i % length);
             let block = i / (heads * length) * key_heads + head / (heads / key_heads);
             let start = block * key_length;
-            let end = match inputs.causal {
-                true => (row + 1 + key_length).saturating_sub(length),
-                false => key_length,
-            };
-            let first = inputs.window.map_or(0, |window| end.saturating_sub(window));
+            let past = (row + 1 + key_length).saturating_sub(length);
+            let end = if inputs.causal { past } else { key_length };
+            let first = past.saturating_sub(inputs.window.unwrap_or(usize::MAX));
             let allowed = |j: usize| mask.is_none_or(|mask| mask[i * key_length + j] != 0.0);
             let mut weights: Vec<(usize, f32)> = (first..end)
                 .filter(|&j| allowed(j))
                 .map(|j| {
                     let key = &key[(start + j) * dim..][..dim];
-                    (j, dot(&query[i * dim..][..dim], key) * inputs.scale)
+                    let score = dot(&query[i * dim..][..dim], key) * inputs.scale;
+                    let score = inputs
+                        .limit
+                        .map_or(score, |limit| limit * (score / limit).tanh());
+                    let distance = end - 1 - j;
+                    let bias = bias.filter(|_| distance < distances);
+                    let more = bias.map_or(0.0, |bias| bias[i * distances + distance]);
+                    (j, score + more)
                 })
                 .collect();
             if weights.is_empty() {

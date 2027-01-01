@@ -81,6 +81,7 @@ fn main() -> Result<()> {
                     cached,
                     new,
                     state: i,
+                    ..Default::default()
                 })
                 .collect();
             let shape = [1, 8, sequences * pages * 64, 128];
@@ -100,6 +101,7 @@ fn main() -> Result<()> {
                 cached: 1,
                 new,
                 state,
+                ..Default::default()
             })
             .collect();
         let (pages, count) = (Pages::new(8192, &list, &device)?, sequences * new);

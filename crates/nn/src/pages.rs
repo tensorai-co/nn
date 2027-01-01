@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use nn_core::{DType, Error, Result};
 
 use crate::{Device, Tensor};
@@ -16,6 +18,12 @@ pub struct Sequence {
     /// such as [`gated_delta`](crate::gated_delta). Each sequence needs its own. A
     /// sequence without cached positions starts with an empty state.
     pub state: usize,
+    /// Whether all new positions see each other in [`attention`](crate::attention), also those
+    /// that come later. A [window](crate::AttentionOptions::window) still hides those that are
+    /// too far back. Some models read pictures in this way. If the prompt goes on after
+    /// that, the rest can be another sequence of the same step, with the same pages and more
+    /// cached positions.
+    pub sees_ahead: bool,
 }
 
 /// Where the keys, values and states of several sequences are in one shared cache.
@@ -39,8 +47,8 @@ pub struct Sequence {
 /// );
 /// // One prompt of 20 tokens, and one sequence that adds its 6th.
 /// let sequences = [
-///     Sequence { pages: vec![0, 3], cached: 0, new: 20, state: 0 },
-///     Sequence { pages: vec![5], cached: 5, new: 1, state: 1 },
+///     Sequence { pages: vec![0, 3], cached: 0, new: 20, ..Default::default() },
+///     Sequence { pages: vec![5], cached: 5, new: 1, state: 1, sees_ahead: false },
 /// ];
 /// let pages = Pages::new(16, &sequences, &device)?;
 ///
@@ -61,6 +69,7 @@ pub struct Sequence {
 #[derive(Debug, Clone)]
 pub struct Pages {
     page_length: usize,
+    all: Arc<[Sequence]>,
     table: Tensor,
     sequences: Tensor,
     positions: Tensor,
@@ -98,6 +107,7 @@ impl Pages {
             // Tiles of one row start where the rows do.
             rows.extend([positions.len(), *new, length, sequence.state]);
             rows.extend(&tiles[1..]);
+            rows.push(sequence.sees_ahead.into());
             for (i, tiles) in tiles.iter_mut().enumerate() {
                 *tiles += new.div_ceil(1 << i);
             }
@@ -133,8 +143,9 @@ impl Pages {
         };
         Ok(Self {
             page_length,
+            all: sequences.into(),
             table: next(&[sequences.len(), columns])?,
-            sequences: next(&[sequences.len(), 11])?,
+            sequences: next(&[sequences.len(), 12])?,
             positions: next(&[parts[2].len()])?,
             slots: next(&[parts[3].len()])?,
             tiles,
@@ -142,6 +153,18 @@ impl Pages {
             needed,
             states: is_unique.then_some(most),
         })
+    }
+
+    /// How many positions one page has.
+    pub fn page_length(&self) -> usize {
+        self.page_length
+    }
+
+    /// The sequences of this step, in the order of their new positions. Layers that run at
+    /// another speed, for example once for every four tokens, can describe their own step
+    /// with them.
+    pub fn sequences(&self) -> &[Sequence] {
+        &self.all
     }
 
     /// `I32`: the position of each new token in its sequence, for
