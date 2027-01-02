@@ -28,7 +28,17 @@ impl Reading for Done {
 
 /// The CPU.
 #[derive(Debug, Default)]
-pub struct Cpu;
+pub struct Cpu {
+    index: usize,
+}
+
+impl Cpu {
+    /// The same processor as a device of its own. It shows whether a program moves its values
+    /// between devices, without two GPUs.
+    pub fn numbered(index: usize) -> Self {
+        Self { index }
+    }
+}
 
 /// Memory in 8-byte steps, so that values of every type are aligned.
 struct Memory(RwLock<Vec<u64>>);
@@ -259,7 +269,7 @@ impl Backend for Cpu {
     }
 
     fn index(&self) -> usize {
-        0
+        self.index
     }
 
     fn name(&self) -> &str {

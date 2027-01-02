@@ -476,6 +476,18 @@ pub trait Backend: Send + Sync + fmt::Debug {
     }
     /// Waits for all queued work.
     fn synchronize(&self) -> Result<()>;
+    /// Queues a copy of bytes to the start of `to`, which is on another device. Returns `false`
+    /// if these devices cannot do it, and nothing was copied. Then the bytes go through main
+    /// memory.
+    fn copy_to_device(
+        &self,
+        _from: &Buffer,
+        _offset: usize,
+        _bytes: usize,
+        _to: &Buffer,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Rounds each row to whole steps of 1/127 of its largest absolute value, which is at
     /// least 1e-5. The rows are packed.

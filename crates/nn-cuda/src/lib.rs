@@ -3,6 +3,7 @@
 mod blas;
 mod context;
 mod driver;
+mod peer;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -63,6 +64,11 @@ const LARGEST_EACH: usize = 128;
 const BLOCK: Block = Block::new(256);
 /// Dimensions in `Strided`, as in `gpu.h`.
 const MAX_DIMS: usize = 6;
+
+/// How many GPUs there are. None, if there is no driver.
+pub fn count() -> usize {
+    context::count().unwrap_or(0)
+}
 
 /// An NVIDIA GPU.
 #[derive(Debug)]
@@ -1066,6 +1072,20 @@ impl Backend for Cuda {
 
     fn synchronize(&self) -> Result<()> {
         self.context.wait()
+    }
+
+    fn copy_to_device(
+        &self,
+        from: &Buffer,
+        offset: usize,
+        bytes: usize,
+        to: &Buffer,
+    ) -> Result<bool> {
+        let (from, to) = (from.downcast::<Memory>()?, to.downcast::<Memory>()?);
+        let start = from.address + offset as u64;
+        self.context
+            .copy_to(start, &to.context, to.address, bytes)?;
+        Ok(true)
     }
 
     fn copy(&self, x: View<'_>, out: View<'_>) -> Result<()> {

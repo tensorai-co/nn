@@ -155,6 +155,18 @@ impl Pages {
         })
     }
 
+    /// The same step on another device, for layers that are there.
+    pub fn to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            table: self.table.to_device(device)?,
+            sequences: self.sequences.to_device(device)?,
+            positions: self.positions.to_device(device)?,
+            slots: self.slots.to_device(device)?,
+            all: self.all.clone(),
+            ..*self
+        })
+    }
+
     /// How many positions one page has.
     pub fn page_length(&self) -> usize {
         self.page_length

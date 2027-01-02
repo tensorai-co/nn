@@ -57,6 +57,10 @@ fn main() -> nn::Result<()> {
 Operations return a new tensor. On a GPU they are queued, and `to_vec` waits
 for the result. Weights in `F16` or `BF16` can be used as they are.
 
+All tensors of an operation have to be on one device, and `to_device` moves them. From one GPU to
+another, it copies directly and does not wait. To find what a program forgets to move, use `cpu` and
+`cpu:1` as two devices: they are the same processor, but `nn` refuses to mix them.
+
 ## Attention with a cache
 
 When a model writes text, it keeps the keys and values of earlier tokens.

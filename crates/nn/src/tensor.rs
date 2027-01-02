@@ -188,11 +188,28 @@ impl Tensor {
     }
 
     /// The same values on another device.
+    ///
+    /// From one GPU to another, they are copied directly, and this does not wait. Otherwise
+    /// they go through main memory, after all work that is queued on the first device.
     pub fn to_device(&self, device: &Device) -> Result<Self> {
         if self.device == *device {
             return Ok(self.on(device));
         }
-        Self::from_bytes(&self.to_bytes()?, self.dtype, self.shape(), device)
+        let packed = self.contiguous()?;
+        let size = self.dtype.size();
+        let tensor = Self::uninitialized(self.shape().into(), self.dtype, device)?;
+        if self.is_empty() {
+            return Ok(tensor);
+        }
+        let (offset, bytes) = (packed.layout.offset * size, packed.len() * size);
+        let backend = self.device.backend();
+        if self.device.kind() != device.kind()
+            || !backend.copy_to_device(&packed.buffer, offset, bytes, &tensor.buffer)?
+        {
+            let bytes = packed.to_bytes()?;
+            device.backend().write(&tensor.buffer, &bytes)?;
+        }
+        Ok(tensor)
     }
 
     /// The same values as another type. Floats become integers by dropping

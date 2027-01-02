@@ -57,6 +57,7 @@ api! {
     stream_wait = b"cuStreamSynchronize" (Handle);
     event_create = b"cuEventCreate" (*mut Handle, c_uint);
     event_record = b"cuEventRecord" (Handle, Handle);
+    stream_wait_event = b"cuStreamWaitEvent" (Handle, Handle, c_uint);
     event_query = b"cuEventQuery" (Handle);
     event_wait = b"cuEventSynchronize" (Handle);
     memory_info = b"cuMemGetInfo_v2" (*mut usize, *mut usize);
@@ -67,6 +68,9 @@ api! {
     copy_out = b"cuMemcpyDtoHAsync_v2" (*mut c_void, Address, usize, Handle);
     memory_set = b"cuMemsetD8Async" (Address, c_uchar, usize, Handle);
     copy_inside = b"cuMemcpyDtoDAsync_v2" (Address, Address, usize, Handle);
+    copy_peer = b"cuMemcpyPeerAsync" (Address, Handle, Address, Handle, usize, Handle);
+    peer_check = b"cuDeviceCanAccessPeer" (*mut c_int, c_int, c_int);
+    peer_enable = b"cuCtxEnablePeerAccess" (Handle, c_uint);
     module_load = b"cuModuleLoadData" (*mut Handle, *const c_void);
     module_function = b"cuModuleGetFunction" (*mut Handle, Handle, *const c_char);
     function_set = b"cuFuncSetAttribute" (Handle, c_int, c_int);

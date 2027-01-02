@@ -222,7 +222,10 @@ fn device_names() {
     let cpu: Device = "cpu".parse().unwrap();
     assert_eq!(cpu, Device::cpu());
     assert_eq!(cpu.to_string(), "cpu");
-    for text in ["", "tpu", "cuda:x", "cpu:0", "cuda:999"] {
+    let other: Device = "cpu:1".parse().unwrap();
+    assert_ne!(other, cpu);
+    assert_eq!(other.to_string(), "cpu:1");
+    for text in ["", "tpu", "cuda:x", "cpu:0", "cpu:x", "cuda:999"] {
         assert!(text.parse::<Device>().is_err(), "{text}");
     }
 }

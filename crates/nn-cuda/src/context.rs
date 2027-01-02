@@ -1,7 +1,7 @@
 //! One GPU: its context, its queue of work, its memory and its kernels.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::{CString, c_int, c_uint, c_void},
     fmt,
     mem::MaybeUninit,
@@ -27,6 +27,17 @@ const SMALL: usize = 1 << 20;
 /// How many copies of one size can be on their way to the GPU
 const MAX_WRITES: usize = 64;
 
+/// How many GPUs the driver shows
+pub fn count() -> Result<usize> {
+    let api = Api::get()?;
+    let mut count = 0;
+    // SAFETY: `count` is valid for the call.
+    api.check("cuDeviceGetCount", unsafe {
+        (api.device_count)(&mut count)
+    })?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 /// A GPU that has been opened.
 pub struct Context {
     pub api: &'static Api,
@@ -36,8 +47,12 @@ pub struct Context {
     pub capability: (c_int, c_int),
     /// How many streaming multiprocessors the GPU has
     pub processors: usize,
-    handle: Handle,
-    stream: Handle,
+    pub handle: Handle,
+    pub stream: Handle,
+    /// A place in the queue that another GPU waits for. Only one thread may move it at a time.
+    pub mark: Mutex<Mark>,
+    /// Which other GPUs were asked already whether they can read this one's memory
+    pub peers: Mutex<HashSet<usize>>,
     /// Free blocks by size, ready to be used again
     pool: Mutex<BTreeMap<usize, Vec<Address>>>,
     /// Places for copies by size, the one used longest ago first
@@ -52,7 +67,7 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -61,6 +76,7 @@ impl Context {
         let api = Api::get()?;
         let (mut count, mut device) = (0, 0);
         let (mut handle, mut stream) = (ptr::null_mut(), ptr::null_mut());
+        let mut mark = ptr::null_mut();
         let (mut major, mut minor, mut processors) = (0, 0, 0);
         let mut name = [0u8; 256];
         // SAFETY: every pointer is valid for the call, and `name` has room for
@@ -88,6 +104,7 @@ impl Context {
             api.check("cuDevicePrimaryCtxRetain", code)?;
             api.check("cuCtxSetCurrent", (api.context_set)(handle))?;
             api.check("cuStreamCreate", (api.stream_create)(&mut stream, 0))?;
+            api.check("cuEventCreate", (api.event_create)(&mut mark, NO_TIMING))?;
         }
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         Ok(Self {
@@ -98,6 +115,8 @@ impl Context {
             processors: usize::try_from(processors).unwrap_or(1),
             handle,
             stream,
+            mark: Mutex::new(Mark(mark)),
+            peers: Mutex::default(),
             pool: Mutex::default(),
             staging: Mutex::default(),
             modules: Mutex::default(),
@@ -405,6 +424,12 @@ impl Context {
     }
 }
 
+/// An event of [`Context::mark`]
+pub struct Mark(pub Handle);
+
+// SAFETY: the driver allows its handles to be used from any thread.
+unsafe impl Send for Mark {}
+
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cuda:{} ({})", self.index, self.name)
@@ -443,7 +468,7 @@ impl<T: Copy> From<T> for Arg {
 /// This is safe while a kernel still uses it: all work runs in one queue, so
 /// the next user of the block has to wait its turn.
 pub struct Memory {
-    context: Arc<Context>,
+    pub context: Arc<Context>,
     pub address: Address,
     size: usize,
 }

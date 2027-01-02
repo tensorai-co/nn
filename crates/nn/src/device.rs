@@ -30,6 +30,17 @@ impl Device {
         Self::new(CPU.clone())
     }
 
+    /// How many NVIDIA GPUs there are. This does not open them.
+    ///
+    /// Without a driver or the `cuda` feature, there are none.
+    #[doc(alias = "device_count")]
+    pub fn cuda_count() -> usize {
+        #[cfg(feature = "cuda")]
+        return nn_cuda::count();
+        #[cfg(not(feature = "cuda"))]
+        0
+    }
+
     /// An NVIDIA GPU, numbered from 0.
     ///
     /// Without the `cuda` feature, this returns an error.
@@ -136,6 +147,7 @@ impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind() {
             DeviceKind::Cuda => write!(f, "cuda:{}", self.index()),
+            _ if self.index() > 0 => write!(f, "cpu:{}", self.index()),
             _ => f.write_str("cpu"),
         }
     }
@@ -148,6 +160,9 @@ impl fmt::Debug for Device {
 }
 
 /// Reads `cpu`, `cuda` or `cuda:1`.
+///
+/// `cpu:1` is the same processor as `cpu`, but counts as another device. So a test finds every
+/// value that a program forgot to move, without two GPUs.
 impl FromStr for Device {
     type Err = Error;
 
@@ -161,6 +176,10 @@ impl FromStr for Device {
             None if text == "cpu" => Ok(Self::cpu()),
             None if text == "cuda" => Self::cuda(0),
             Some(("cuda", index)) => Self::cuda(index.parse().map_err(|_| unknown())?),
+            Some(("cpu", index)) => match index.parse() {
+                Ok(0) | Err(_) => Err(unknown()),
+                Ok(index) => Ok(Self::new(Arc::new(nn_cpu::Cpu::numbered(index)))),
+            },
             _ => Err(unknown()),
         }
     }

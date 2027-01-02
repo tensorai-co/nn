@@ -95,8 +95,9 @@ order, so its results are already in the right places.
       growing cache. 10 new families, among them Qwen3.5, Qwen4 and Kimi Linear.
 - [x] **`causal_conv1d`**, a short convolution over the last few positions. 16 new
       families, including all of those with gated delta attention.
-- [ ] **Several GPUs:** `all_reduce`, `all_gather`, and direct copies from one GPU
-      to another. Today a copy goes through main memory.
+- [x] **Direct copies from one GPU to another,** without waiting. `tests/devices.rs` checks them
+      if there are two.
+- [ ] **All GPUs on one layer:** `all_reduce` and `all_gather`.
 - [ ] **Building blocks for sampling:** `sort`, `cumsum`, `log_softmax` and random
       numbers. The rules, such as temperature and top-p, stay out.
 - [x] **GGUF weight types**, such as `Q8_0` and `Q4_K`. All of them are blocks of 16 or
