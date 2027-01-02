@@ -83,6 +83,26 @@ pub fn round_rows(x: &Tensor) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Rounds to 4-bit floats: each 16 values of a row become multiples of one scale, as in
+/// `NVFP4`. The size of a row has to be a multiple of 16.
+///
+/// The result has the same type as `x`. Models that were trained for a cache in `NVFP4` do this
+/// to their keys and values.
+#[doc(alias = "fake_quantize")]
+pub fn round_nvfp4(x: &Tensor) -> Result<Tensor> {
+    check_float("round_nvfp4", x)?;
+    let dim = last("round_nvfp4", x)?;
+    if !dim.is_multiple_of(16) {
+        return shape_error(format!("a row has {dim} values, not a multiple of 16"));
+    }
+    let x = x.contiguous()?;
+    let out = like(&x)?;
+    if !x.is_empty() {
+        x.device().backend().round_nvfp4(x.view(), out.view())?;
+    }
+    Ok(out)
+}
+
 /// Turns the last dimension into probabilities that add up to 1.
 pub fn softmax(x: &Tensor) -> Result<Tensor> {
     check_float("softmax", x)?;

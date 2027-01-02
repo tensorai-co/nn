@@ -1261,6 +1261,13 @@ impl Backend for Cuda {
         }
     }
 
+    fn round_nvfp4(&self, x: View<'_>, out: View<'_>) -> Result<()> {
+        let count = x.layout.len() / 16;
+        let name = format!("nn_round_nvfp4_{}", suffix(x.dtype));
+        let args = args![address(x)?, address(out)?, count as i64];
+        unsafe { self.spread("normalize", &name, count, args) }
+    }
+
     fn softmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
         let (rows, dim) = rows(x);
         let (from, to) = (address(x)?, address(out)?);

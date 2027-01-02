@@ -1014,6 +1014,9 @@ fn everything_else() {
             let dim = shape[3];
             check("softmax", &nn::softmax);
             check("round_rows", &nn::round_rows);
+            if dim.is_multiple_of(16) {
+                check("round_nvfp4", &nn::round_nvfp4);
+            }
             check("argmax", &nn::argmax);
             check("add", &|x| nn::add(x, &x.slice(2, 0..1)?));
             check("mul", &|x| {

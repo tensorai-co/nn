@@ -150,7 +150,7 @@ GPU reads fastest, without taking more memory. The results stay the same.
 
 | Group | Functions |
 |---|---|
-| Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `round_rows`, `attention` |
+| Layers | `linear`, `grouped_linear`, `embedding`, `rms_norm`, `layer_norm`, `round_rows`, `round_nvfp4`, `attention` |
 | Layers with a state | `gated_delta`, `selective_scan`, `selective_scan_each`, `causal_conv1d` |
 | Joined | `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`, `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates` |
 | Positions | `rope`, `rope_interleaved`, `rope_frequencies` |

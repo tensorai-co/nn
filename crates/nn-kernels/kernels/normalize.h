@@ -1,4 +1,5 @@
 #include "gpu.h"
+#include "types.h"
 
 // One block for each row.
 
@@ -130,6 +131,27 @@ NN_FN void round_rows(const T *x, T *out, int dim) {
     out[i] = from_float<T>(rintf(to_float(x[i]) * scale) / scale);
 }
 
+// Rounds each 16 values to 4-bit floats, which share one scale as an 8-bit float. `count` is the
+// number of these groups.
+template <typename T>
+NN_FN void round_nvfp4(const T *x, T *out, int64 count) {
+  for (int64 i = first_item(); i < count; i += item_step()) {
+    float v[16], largest = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+      v[k] = to_float(x[i * 16 + k]);
+      largest = fmaxf(largest, fabsf(v[k]));
+    }
+    const float scale = from_e4m3(to_e4m3(fminf(fmaxf(largest / 6.0f, 1.0f / 512), 448.0f)));
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+      const float size = fminf(fabsf(v[k] / scale), 6.0f);
+      const float step = size < 2.0f ? 0.5f : size < 4.0f ? 1.0f : 2.0f;
+      out[i * 16 + k] = from_float<T>(copysignf(rintf(size / step) * step, v[k]) * scale);
+    }
+  }
+}
+
 #define DEFINE_NORM(X, TX, W, TW)                                                             \
   NN_KERNEL nn_normalize_##X##_##W(const TX *x, const TW *weight, const TW *bias, TX *out,    \
                                    int dim, float eps, int center, Strided rows) {                         \
@@ -144,6 +166,9 @@ NN_FN void round_rows(const T *x, T *out, int dim) {
   DEFINE_NORM(NAME, T, f16, half_t)                                                    \
   DEFINE_NORM(NAME, T, bf16, bf16_t)                                                   \
   NN_KERNEL nn_round_rows_##NAME(const T *x, T *out, int dim) { round_rows(x, out, dim); } \
+  NN_KERNEL nn_round_nvfp4_##NAME(const T *x, T *out, int64 count) {                   \
+    round_nvfp4(x, out, count);                                                        \
+  }                                                                                    \
   NN_KERNEL nn_softmax_##NAME(const T *x, T *out, int dim) { softmax(x, out, dim); } \
   NN_KERNEL nn_softmax_eight_##NAME(const T *x, T *out, int dim) { softmax_eight(x, out, dim); }
 NN_FOR_FLOATS(DEFINE)

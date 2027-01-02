@@ -498,6 +498,11 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// least 1e-5. The rows are packed.
     fn round_rows(&self, x: View<'_>, out: View<'_>) -> Result<()>;
 
+    /// Rounds each 16 values next to each other to `F4E2M1`, with one scale in `F8E4M3`: a
+    /// sixth of their largest absolute value, which is at least 1/512 and at most 448. Both
+    /// sides are packed, and have a multiple of 16 values.
+    fn round_nvfp4(&self, x: View<'_>, out: View<'_>) -> Result<()>;
+
     /// Copies and converts. Both sides may have any strides, but they do not
     /// share memory.
     fn copy(&self, x: View<'_>, out: View<'_>) -> Result<()>;

@@ -429,6 +429,57 @@ fn rows_are_rounded_to_steps_of_their_largest_value() {
     }
 }
 
+/// The numbers are from the code of Bienenelfe 1.1 in Transformers.
+#[test]
+fn groups_are_rounded_to_four_bits() {
+    let x = [
+        [
+            6.0f32, -5.0, 0.25, 0.75, -1.75, 2.5, 3.5, 1.25, 0.1, -0.3, 4.9, 5.1, 0.0, 1.0, -2.0,
+            3.0,
+        ],
+        [
+            1e-4, -2e-3, 1e-3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5e-4,
+        ],
+        [
+            0.77, -0.1, 0.2, 0.3, 0.05, 0.6, 0.41, 0.33, -0.52, 0.11, 0.9, -0.9, 0.07, 0.15, 0.25,
+            0.35,
+        ],
+    ];
+    let expected = [
+        [
+            6.0f32, -4.0, 0.0, 1.0, -2.0, 2.0, 4.0, 1.0, 0.0, -0.5, 4.0, 6.0, 0.0, 1.0, -2.0, 3.0,
+        ],
+        [
+            0.0,
+            -0.001953125,
+            0.0009765625,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0009765625,
+        ],
+        [
+            0.625, -0.078125, 0.234375, 0.3125, 0.078125, 0.625, 0.46875, 0.3125, -0.46875,
+            0.078125, 0.9375, -0.9375, 0.078125, 0.15625, 0.234375, 0.3125,
+        ],
+    ];
+    for device in devices() {
+        let x = Tensor::from_slice(x.as_flattened(), [3, 16], &device).unwrap();
+        let y = nn::round_nvfp4(&x).unwrap().to_vec::<f32>().unwrap();
+        close("round_nvfp4", &y, expected.as_flattened(), 0.0);
+        assert!(nn::round_nvfp4(&x.slice(1, 0..12).unwrap()).is_err());
+    }
+}
+
 /// With the same speed for all values of a head, it is the same as `selective_scan`.
 #[test]
 fn selective_scan_each_with_equal_speeds() {

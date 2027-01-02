@@ -441,6 +441,26 @@ impl Backend for Cpu {
         store_f32(out, &values)
     }
 
+    fn round_nvfp4(&self, x: View<'_>, out: View<'_>) -> Result<()> {
+        let mut values = load_f32(x)?;
+        values.par_chunks_mut(16).for_each(|group| {
+            let largest = group.iter().fold(0.0f32, |most, v| most.max(v.abs()));
+            let scale = (largest / 6.0).clamp(1.0 / 512.0, 448.0);
+            let scale = ops::from_e4m3(ops::to_e4m3(scale));
+            for value in group {
+                let size = (*value / scale).abs().min(6.0);
+                let step = match size {
+                    ..2.0 => 0.5,
+                    ..4.0 => 1.0,
+                    _ => 2.0,
+                };
+                let size = (size / step).round_ties_even() * step;
+                *value = size.copysign(*value) * scale;
+            }
+        });
+        store_f32(out, &values)
+    }
+
     fn softmax(&self, x: View<'_>, out: View<'_>) -> Result<()> {
         let mut values = load_f32(x)?;
         values
