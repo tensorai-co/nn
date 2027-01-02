@@ -120,6 +120,11 @@ pub fn exp(x: &Tensor) -> Result<Tensor> {
     unary(Unary::Exp, "exp", x)
 }
 
+/// The square root. Values below 0 give NaN.
+pub fn sqrt(x: &Tensor) -> Result<Tensor> {
+    unary(Unary::Sqrt, "sqrt", x)
+}
+
 /// `ln(1 + exp(x))`
 pub fn softplus(x: &Tensor) -> Result<Tensor> {
     unary(Unary::Softplus, "softplus", x)

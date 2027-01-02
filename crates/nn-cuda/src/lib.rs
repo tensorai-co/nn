@@ -128,6 +128,7 @@ struct AttentionMemory {
     mask: Address,
     sink: Address,
     bias: Address,
+    chosen: Address,
     pages: Address,
     sequences: Address,
 }
@@ -152,6 +153,8 @@ struct AttentionShape {
     scale: f32,
     limit: f32,
     distances: i32,
+    blocks: i32,
+    block_size: i32,
     page_length: i32,
     page_columns: i32,
     sequence_count: i32,
@@ -928,6 +931,7 @@ fn unary_code(operation: Unary) -> Result<(i32, f32, f32)> {
         Unary::Clamp { min, max } => (8, min, max),
         Unary::Affine { scale, offset } => (9, scale, offset),
         Unary::Xielu { positive, negative } => (10, positive, negative),
+        Unary::Sqrt => (11, 0.0, 0.0),
         _ => return Err(Error::NoKernel(format!("no CUDA kernel for {operation:?}"))),
     })
 }
@@ -1580,6 +1584,7 @@ impl Backend for Cuda {
             mask: or_null(inputs.mask)?,
             sink: or_null(inputs.sink)?,
             bias: or_null(inputs.bias)?,
+            chosen: or_null(inputs.chosen.map(|(chosen, _)| chosen))?,
             pages: or_null(inputs.pages.map(|pages| pages.table))?,
             sequences: or_null(inputs.pages.map(|pages| pages.sequences))?,
         };
@@ -1604,6 +1609,8 @@ impl Backend for Cuda {
             scale: inputs.scale,
             limit: inputs.limit.unwrap_or(0.0),
             distances: int(inputs.bias.map_or(0, |bias| bias.last()))?,
+            blocks: int(inputs.chosen.map_or(0, |(chosen, _)| chosen.last()))?,
+            block_size: int(inputs.chosen.map_or(1, |(_, size)| size))?,
             page_length: paged(|pages| pages.page_length)?,
             page_columns: paged(|pages| pages.table.last())?,
             sequence_count: paged(|pages| pages.sequences.shape()[0])?,

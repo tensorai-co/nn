@@ -122,6 +122,8 @@ pub struct AttentionOptions {
     pub limit: Option<f32>,
     /// What to add to the score of a key, by how far it is before the query
     pub bias: Option<Tensor>,
+    /// Which blocks of keys each query sees, and how many keys are in a block
+    pub chosen: Option<(Tensor, usize)>,
     /// Where the keys of each sequence are, if they share one cache
     pub pages: Option<Pages>,
 }
@@ -203,6 +205,20 @@ impl AttentionOptions {
     #[must_use]
     pub fn bias(mut self, bias: Tensor) -> Self {
         self.bias = Some(bias);
+        self
+    }
+
+    /// Sets [`chosen`](Self::chosen), for models that look for the best places first, and then
+    /// see only those.
+    ///
+    /// It is `Bool` and `[length, blocks]`, and the same for all batches and heads. The first
+    /// block has the first `size` keys of a sequence, and so on. Keys after the last block are
+    /// always seen. Unlike a [`mask`](Self::mask), this also works with [`pages`](Self::pages),
+    /// and it is small.
+    #[doc(alias = "sparse attention")]
+    #[must_use]
+    pub fn chosen(mut self, blocks: Tensor, size: usize) -> Self {
+        self.chosen = Some((blocks, size));
         self
     }
 }
@@ -289,6 +305,22 @@ pub fn attention(
             Some(bias.contiguous()?).filter(|bias| !bias.is_empty())
         }
     };
+    let chosen = match &options.chosen {
+        None => None,
+        Some((chosen, size)) => {
+            check_dtype("attention", chosen, DType::Bool)?;
+            query.check_device(chosen)?;
+            if !matches!(*chosen.shape(), [rows, _] if rows == length) || *size == 0 {
+                return shape_error(format!(
+                    "the chosen blocks of {size} keys are {:?}, expected [{length}, blocks]",
+                    chosen.shape()
+                ));
+            }
+            // With no blocks, all keys are seen.
+            let chosen = Some(chosen.contiguous()?).filter(|chosen| !chosen.is_empty());
+            chosen.map(|chosen| (chosen, *size))
+        }
+    };
     let mask = match &options.mask {
         None => None,
         Some(mask) => {
@@ -339,6 +371,7 @@ pub fn attention(
             scale: options.scale.unwrap_or_else(|| (dim as f32).sqrt().recip()),
             limit: options.limit,
             bias: bias.as_ref().map(Tensor::view),
+            chosen: chosen.as_ref().map(|(chosen, size)| (chosen.view(), *size)),
             pages: options.pages.as_ref().map(Pages::view),
         };
         let device = query.device();

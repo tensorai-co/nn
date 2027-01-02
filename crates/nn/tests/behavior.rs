@@ -140,6 +140,56 @@ fn a_position_that_sees_nothing_gives_zeros() {
 }
 
 #[test]
+fn chosen_blocks_equal_a_mask() {
+    for device in devices() {
+        let get = |x: Tensor| x.to_vec::<f32>().unwrap();
+        let (q, k) = (
+            random(&[1, 2, 2, 32], 3, &device),
+            random(&[1, 2, 16, 32], 4, &device),
+        );
+        // The first query sees block 1 of 4 keys, and the second one blocks 0 and 2. Both see
+        // the keys from 12 on.
+        let chosen = [[false, true, false], [true, false, true]];
+        let sees = |row: &[bool; 3], key: usize| key >= 12 || row[key / 4];
+        let mask: Vec<bool> = chosen
+            .iter()
+            .flat_map(|row| (0..16).map(|key| sees(row, key)))
+            .collect();
+        let chosen = Tensor::from_slice(chosen.as_flattened(), [2, 3], &device).unwrap();
+        let mask = Tensor::from_slice(&mask, [2, 16], &device).unwrap();
+        let causal = AttentionOptions::new().causal(true);
+        let run = |options: AttentionOptions| get(nn::attention(&q, &k, &k, &options).unwrap());
+        let expected = run(causal.clone().mask(mask));
+        close(
+            "chosen",
+            &run(causal.clone().chosen(chosen.clone(), 4)),
+            &expected,
+            1e-5,
+        );
+
+        // The same keys in pages, as two sequences with one query each
+        let pages = [15, 16].map(|count| Sequence {
+            pages: vec![0, 1],
+            cached: count - 1,
+            new: 1,
+            ..Sequence::default()
+        });
+        let pages = Pages::new(8, &pages, &device).unwrap();
+        let found = run(causal.chosen(chosen, 4).pages(pages));
+        close("chosen in pages", &found, &expected, 1e-5);
+    }
+}
+
+#[test]
+fn square_roots() {
+    for device in devices() {
+        let x = Tensor::from_slice(&[0.0_f32, 0.25, 2.0, 1e6], [4], &device).unwrap();
+        let found = nn::sqrt(&x).unwrap().to_vec::<f32>().unwrap();
+        close("sqrt", &found, &[0.0, 0.5, 2.0_f32.sqrt(), 1e3], 1e-6);
+    }
+}
+
+#[test]
 fn ties_and_order() {
     for device in devices() {
         let x = Tensor::from_slice(&[3.0, 7.0, 7.0, 1.0, -1.0, 7.0], [1, 6], &device).unwrap();

@@ -155,7 +155,7 @@ GPU reads fastest, without taking more memory. The results stay the same.
 | Joined | `store_heads`, `add_rms_norm`, `gated_rms_norm`, `add_gated`, `top_k_softmax`, `causal_conv1d_silu`, `gated_delta_rates` |
 | Positions | `rope`, `rope_interleaved`, `rope_frequencies` |
 | Activations | `silu`, `glu`, `swiglu`, `swiglu_with`, `gelu`, `gelu_tanh`, `relu`, `sigmoid`, `tanh`, `softplus`, `softmax`, `xielu` |
-| Math | `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `matmul` |
+| Math | `add`, `sub`, `mul`, `div`, `affine`, `clamp`, `exp`, `sqrt`, `matmul` |
 | Over a dimension | `sum`, `mean`, `max`, `weighted_sum` |
 | Selection | `argmax`, `top_k`, `argsort`, `gather`, `masked_fill`, `cat` |
 

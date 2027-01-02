@@ -604,6 +604,7 @@ impl Backend for Cpu {
         let mask = inputs.mask.map(load_f32).transpose()?;
         let sink = inputs.sink.map(load_f32).transpose()?;
         let bias = inputs.bias.map(load_f32).transpose()?;
+        let chosen = inputs.chosen.map(|(view, _)| load_f32(view)).transpose()?;
         let Some(pages) = inputs.pages else {
             let values = ops::attention(
                 &inputs,
@@ -612,6 +613,7 @@ impl Backend for Cpu {
                 mask.as_deref(),
                 sink.as_deref(),
                 bias.as_deref(),
+                chosen.as_deref(),
             )?;
             return store_f32(out, &values);
         };
@@ -656,6 +658,9 @@ impl Backend for Cpu {
                 all.map(one).transpose()
             };
             let (sink, bias) = (of_rows(inputs.sink)?, of_rows(inputs.bias)?);
+            let blocks = inputs.chosen.map_or(0, |(view, _)| view.last());
+            let chosen = chosen.as_deref();
+            let chosen = chosen.map(|all| &all[first * blocks..][..rows * blocks]);
             let sees_ahead = sequence.last().is_some_and(|&value| value != 0);
             let inputs = Attention {
                 causal: inputs.causal && (inputs.only_past || !sees_ahead),
@@ -668,6 +673,7 @@ impl Backend for Cpu {
                 None,
                 sink.as_deref(),
                 bias.as_deref(),
+                chosen,
             )?;
             let layout = part(out);
             store_f32(

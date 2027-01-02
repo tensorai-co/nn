@@ -1,7 +1,7 @@
 #include "gpu.h"
 
 // The same numbers as `unary_code` in the backend.
-enum { SILU, SIGMOID, RELU, TANH, EXP, SOFTPLUS, GELU, GELU_TANH, CLAMP, AFFINE, XIELU };
+enum { SILU, SIGMOID, RELU, TANH, EXP, SOFTPLUS, GELU, GELU_TANH, CLAMP, AFFINE, XIELU, SQRT };
 
 // `p` and `q` are the settings of the operations that have some.
 NN_FN float unary(int operation, float x, float p, float q) {
@@ -17,6 +17,7 @@ NN_FN float unary(int operation, float x, float p, float q) {
     case GELU_TANH: return 0.5f * x * (1.0f + tanhf((x + 0.044715f * x * x * x) * 0.79788456f));
     case CLAMP: return x < p ? p : x > q ? q : x;
     case XIELU: return (x > 0.0f ? p * x * x : q * (expm1f(x) - x)) + 0.5f * x;
+    case SQRT: return sqrtf(x);
     default: return x * p + q;
   }
 }

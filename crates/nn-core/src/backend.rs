@@ -131,6 +131,8 @@ pub enum Unary {
     Tanh,
     /// `e` to the power of `x`
     Exp,
+    /// The square root
+    Sqrt,
     /// `ln(1 + exp(x))`
     Softplus,
     /// `x` times the normal distribution up to `x`
@@ -317,6 +319,9 @@ pub struct Attention<'a> {
     /// `[batch, heads, length, distances]`, packed: what to add after that to the score of the
     /// last key a position may see, the one before it, and so on. Only if `causal`.
     pub bias: Option<View<'a>>,
+    /// `Bool`, `[length, blocks]`, packed: which blocks of this many keys each row of a query
+    /// sees, counted from the first key of its sequence. It sees all keys after the last block.
+    pub chosen: Option<(View<'a>, usize)>,
     /// With pages, `batch` is 1, `length` counts the query rows of all
     /// sequences, and `key_length` is the size of the cache. There is no mask.
     pub pages: Option<Pages<'a>>,

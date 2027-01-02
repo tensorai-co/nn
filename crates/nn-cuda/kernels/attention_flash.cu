@@ -102,7 +102,7 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
   const int end = min(block.high(s, block.position(s, rows - 1)), begin + part_keys);
   // Every row of this warp sees all keys between these two.
   const int free_from = block.low(s, block.position(s, min(rows, warp_row + GROUPS * 16) - 1));
-  const int free_to = m.mask ? 0 : block.high(s, block.position(s, warp_row));
+  const int free_to = m.mask || m.chosen ? 0 : block.high(s, block.position(s, warp_row));
   const float scale = s.scale * 1.44269504f;  // for powers of 2, not of e
 
   // Starts copying the rows of a cache from row `from` on.
@@ -172,7 +172,7 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
       }
     }
 
-    // Only the first and last few groups need this, unless there is a mask.
+    // Only the first and last few groups need this, unless each row sees other keys.
     if (start < free_from || start + KEYS > free_to) {
 #pragma unroll
       for (int g = 0; g < GROUPS; g++) {
@@ -182,10 +182,13 @@ NN_FN void flash(const AttentionMemory<T> &m, const AttentionShape &s, float *su
           const int position = block.position(s, row);
           const int low = block.low(s, position), high = block.high(s, position);
           const unsigned char *mask = m.mask && row < rows ? block.mask(m, s, row) : nullptr;
+          const unsigned char *chosen = m.chosen && row < rows ? block.chosen(m, s, row) : nullptr;
 #pragma unroll
           for (int j = 0; j < COLUMNS; j++) {
             const int at = start + j * 8 + c + p % 2;
-            if (at < low || at >= high || (mask && !mask[at])) score[g][j][p] = NONE;
+            if (at < low || at >= high || (mask && !mask[at]) ||
+                (chosen && !is_chosen(s, chosen, at)))
+              score[g][j][p] = NONE;
           }
         }
       }

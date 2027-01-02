@@ -9,6 +9,7 @@ struct AttentionMemory {
   const unsigned char *mask;  // or null
   const T *sink;              // or null
   const T *bias;              // or null, see `bias_of`
+  const unsigned char *chosen;  // or null, see `Rows::chosen`
   const int *pages;           // or null, and so is `sequences`
   const int *sequences;
 };
@@ -21,6 +22,7 @@ struct AttentionShape {
   float scale;
   float limit;  // or 0, see `limited`
   int distances;  // the columns of `bias`
+  int blocks, block_size;  // the columns of `chosen`, and how many keys each one is for
   int page_length, page_columns, sequence_count;
   // How a block splits the work, see `Rows`. `tile_column` is that of `sequences`.
   int shared, tile, tile_column;
@@ -91,6 +93,13 @@ struct Rows {
            (int64)position(s, i) * s.key_length;
   }
 
+  // Which blocks of keys row i sees. All heads see the same ones.
+  template <typename T>
+  NN_FN const unsigned char *chosen(const AttentionMemory<T> &m, const AttentionShape &s,
+                                    int i) const {
+    return m.chosen + (before % s.length + i / s.shared) * s.blocks;
+  }
+
   // Position i of the sequence sees the keys from `low(i)` to before `high(i)`.
   NN_FN int high(const AttentionShape &s, int i) const {
     return causal ? min(key_length, i + 1 + key_length - length) : key_length;
@@ -103,6 +112,13 @@ struct Rows {
     return PAGED ? (int64)pages[i / s.page_length] * s.page_length + i % s.page_length : i;
   }
 };
+
+// Whether a row sees a key, if `chosen` is what it has in the table. The keys after the last
+// block are always seen.
+NN_FN bool is_chosen(const AttentionShape &s, const unsigned char *chosen, int key) {
+  const int block = key / s.block_size;
+  return block >= s.blocks || chosen[block];
+}
 
 // A score after scaling, if they have a limit.
 NN_FN float limited(const AttentionShape &s, float score) {

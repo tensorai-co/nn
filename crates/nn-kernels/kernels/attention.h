@@ -14,6 +14,7 @@ NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
   const T *query = m.query + rows.before * s.dim, *key = m.key + rows.key;
   const T *value = m.value + rows.value;
   const unsigned char *mask = m.mask ? rows.mask(m, s, 0) : nullptr;
+  const unsigned char *chosen = m.chosen ? rows.chosen(m, s, 0) : nullptr;
   const int me = threadIdx.x, end = rows.high(s, rows.first);
 
   for (int i = me; i < s.dim; i += THREADS) q[i] = to_float(query[i]);
@@ -23,7 +24,7 @@ NN_FN void attention(const AttentionMemory<T> &m, const AttentionShape &s) {
   float max = -INFINITY, total = 0.0f;
   for (int start = rows.low(s, rows.first); start < end; start += THREADS) {
     const int j = start + me;
-    const bool visible = j < end && (!mask || mask[j]);
+    const bool visible = j < end && (!mask || mask[j]) && (!chosen || is_chosen(s, chosen, j));
     const int64 slot = visible ? rows.slot(s, j) : 0;
     float score = -INFINITY;
     if (visible) {

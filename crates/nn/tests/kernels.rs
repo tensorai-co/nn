@@ -10,13 +10,14 @@ use nn::{
 
 type Unary = fn(&Tensor) -> Result<Tensor>;
 
-const UNARY: [(&str, Unary); 9] = [
+const UNARY: [(&str, Unary); 10] = [
     ("silu", nn::silu),
     ("sigmoid", nn::sigmoid),
     ("relu", nn::relu),
     ("tanh", nn::tanh),
     ("exp", nn::exp),
     ("softplus", nn::softplus),
+    ("sqrt", |x| nn::sqrt(&nn::mul(x, x)?)),
     ("gelu", nn::gelu),
     ("gelu_tanh", nn::gelu_tanh),
     ("xielu", |x| nn::xielu(x, 0.8, 1.1)),
@@ -483,6 +484,11 @@ fn grouped_linear() {
     check_all_ran("grouped_linear", &ran);
 }
 
+/// About half of these are `true`.
+fn some(shape: &[usize], device: &Device) -> Result<Tensor> {
+    nn::relu(&random(shape, DType::F32, 9, device)?)?.cast(DType::Bool)
+}
+
 #[test]
 fn attention_options() {
     // heads, key heads, length, key length, head size, value size, window
@@ -511,11 +517,14 @@ fn attention_options() {
                 (false, 0, None, 50),
                 (true, 3, Some(5.0), 200),
             ];
-            for (windowed, sink, limit, distances) in kinds {
+            let kinds = kinds
+                .into_iter()
+                .flat_map(|kind| [(kind, false), (kind, true)]);
+            for ((windowed, sink, limit, distances), chosen) in kinds {
                 let label = format!(
                     "attention {heads}/{key_heads}x{length}/{key_length}x{dim}/{value_dim}, \
                      window {window} {windowed}, sink {sink}, limit {limit:?}, \
-                     {distances} distances"
+                     {distances} distances, chosen {chosen}"
                 );
                 ran.extend(compare(
                     "attention",
@@ -542,6 +551,9 @@ fn attention_options() {
                         if distances > 0 {
                             let shape = [2, heads, length, distances];
                             options = options.bias(random(&shape, dtype, 5, device)?);
+                        }
+                        if chosen {
+                            options = options.chosen(some(&[length, key_length / 4], device)?, 4);
                         }
                         nn::attention(&q, &k, &v, &options)
                     },
@@ -594,16 +606,18 @@ fn attention_with_pages() {
             })
             .collect();
         for dtype in FLOATS {
-            for (window, limit, distances) in [
-                (None, None, 0),
-                (Some(100), None, 0),
-                (None, Some(0.7), 0),
-                (Some(100), None, 100),
-                (None, None, 70),
+            for (window, limit, distances, blocks) in [
+                (None, None, 0, 0),
+                (Some(100), None, 0, 0),
+                (None, Some(0.7), 0, 0),
+                (Some(100), None, 100, 0),
+                (None, None, 70, 0),
+                (None, None, 0, 250),
+                (Some(100), None, 0, 20),
             ] {
                 let label = format!(
                     "pages of {page_length}, {heads}/2 heads of {dim}, {window:?}, {limit:?}, \
-                     {distances} distances"
+                     {distances} distances, {blocks} blocks"
                 );
                 ran.extend(compare(
                     "attention",
@@ -627,6 +641,9 @@ fn attention_with_pages() {
                         if distances > 0 {
                             let shape = [1, heads, new, distances];
                             options = options.bias(random(&shape, dtype, 6, device)?);
+                        }
+                        if blocks > 0 {
+                            options = options.chosen(some(&[new, blocks], device)?, 4);
                         }
                         nn::attention(&q, &k, &v, &options)
                     },

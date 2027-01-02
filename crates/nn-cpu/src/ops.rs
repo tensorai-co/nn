@@ -26,6 +26,7 @@ pub fn unary(operation: Unary, x: f32) -> f32 {
         Unary::Clamp { .. } => x,
         Unary::Tanh => x.tanh(),
         Unary::Exp => x.exp(),
+        Unary::Sqrt => x.sqrt(),
         Unary::Softplus => (-x.abs()).exp().ln_1p() + x.max(0.0),
         Unary::Gelu => 0.5 * x * libm::erfcf(-x * std::f32::consts::FRAC_1_SQRT_2),
         Unary::GeluTanh => {
@@ -158,7 +159,11 @@ pub fn attention(
     mask: Option<&[f32]>,
     sink: Option<&[f32]>,
     bias: Option<&[f32]>,
+    chosen: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
+    let (blocks, block_size) = inputs
+        .chosen
+        .map_or((0, 1), |(view, size)| (view.last(), size));
     let distances = inputs.bias.map_or(0, |bias| bias.last());
     let (query, key, value) = (query?, key?, value?);
     let (key_heads, value_dim) = (inputs.key.shape()[1], inputs.value.last());
@@ -173,7 +178,12 @@ pub fn attention(
             let past = (row + 1 + key_length).saturating_sub(length);
             let end = if inputs.causal { past } else { key_length };
             let first = past.saturating_sub(inputs.window.unwrap_or(usize::MAX));
-            let allowed = |j: usize| mask.is_none_or(|mask| mask[i * key_length + j] != 0.0);
+            let chosen = chosen.map(|chosen| &chosen[row * blocks..][..blocks]);
+            let allowed = |j: usize| {
+                let block = chosen.and_then(|chosen| chosen.get(j / block_size));
+                block.is_none_or(|&chosen| chosen != 0.0)
+                    && mask.is_none_or(|mask| mask[i * key_length + j] != 0.0)
+            };
             let mut weights: Vec<(usize, f32)> = (first..end)
                 .filter(|&j| allowed(j))
                 .map(|j| {

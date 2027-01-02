@@ -17,7 +17,7 @@ pub use joined::{
 pub use linear::{grouped_linear, linear, matmul};
 pub use math::{
     SwigluOptions, add, affine, clamp, div, exp, gelu, gelu_tanh, glu, masked_fill, max, mean, mul,
-    relu, sigmoid, silu, softplus, sub, sum, swiglu, swiglu_with, tanh, weighted_sum, xielu,
+    relu, sigmoid, silu, softplus, sqrt, sub, sum, swiglu, swiglu_with, tanh, weighted_sum, xielu,
 };
 pub use norm::{layer_norm, rms_norm, round_rows, softmax};
 pub use recurrent::{
